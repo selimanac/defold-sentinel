@@ -1,104 +1,124 @@
 platforms:
-  armv7-ios:
-    context:
-      excludeLibs: [physics, LinearMath, BulletDynamics, BulletCollision, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, vpx]
-      excludeSymbols: [ScriptBox2DExt, ScriptModelExt]
-      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, record_null]
   arm64-ios:
     context:
-      excludeLibs: [physics, LinearMath, BulletDynamics, BulletCollision, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, vpx]
-      excludeSymbols: [ScriptBox2DExt, ScriptModelExt]
+      excludeLibs: [gamesys_rig, rig, record, record_script, physics, box2d_defold, script_box2d_defold, gamesys_model]
+      excludeSymbols: [ScriptRecord, ScriptBox2DExt, ScriptModelExt]
       symbols: []
-      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, record_null]
+      libs: [gamesys_rig_null, rig_null, physics_3d, gamesys_model_null]
       frameworks: []
       linkFlags: []
-  x86_64-ios:
+  arm64_sim-ios:
     context:
-      excludeLibs: [physics, LinearMath, BulletDynamics, BulletCollision, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, vpx]
-      excludeSymbols: [ScriptBox2DExt, ScriptModelExt]
-      symbols: []
-      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, record_null]
-      frameworks: []
-      linkFlags: []
+      excludeLibs: [physics, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, record_script]
+      excludeSymbols: [ScriptBox2DExt, ScriptModelExt, ScriptRecord]
+      libs: [physics_3d, gamesys_rig_null, gamesys_model_null, rig_null]
   armv7-android:
     context:
-      excludeLibs: [physics, LinearMath, BulletDynamics, BulletCollision, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, vpx]
+      excludeLibs: [gamesys_rig, rig, record, record_script, physics, box2d_defold, script_box2d_defold, gamesys_model]
       excludeJars: []
-      excludeSymbols: [ScriptBox2DExt, ScriptModelExt]
+      excludeSymbols: [ScriptRecord, ScriptBox2DExt, ScriptModelExt]
       symbols: []
-      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, record_null]
+      libs: [gamesys_rig_null, rig_null, physics_3d, gamesys_model_null]
       linkFlags: []
       jetifier: true
   arm64-android:
     context:
-      excludeLibs: [physics, LinearMath, BulletDynamics, BulletCollision, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, vpx]
+      excludeLibs: [gamesys_rig, rig, record, record_script, physics, box2d_defold, script_box2d_defold, gamesys_model]
       excludeJars: []
-      excludeSymbols: [ScriptBox2DExt, ScriptModelExt]
+      excludeSymbols: [ScriptRecord, ScriptBox2DExt, ScriptModelExt]
       symbols: []
-      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, record_null]
+      libs: [gamesys_rig_null, rig_null, physics_3d, gamesys_model_null]
       linkFlags: []
       jetifier: true
+  x86_64-android:
+    context:
+      excludeLibs: [physics, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, record_script]
+      excludeSymbols: [ScriptBox2DExt, ScriptModelExt, ScriptRecord]
+      libs: [physics_3d, gamesys_rig_null, gamesys_model_null, rig_null]
   arm64-osx:
     context:
-      excludeLibs: [physics, LinearMath, BulletDynamics, BulletCollision, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, vpx, graphics, graphics_vulkan, platform_vulkan, MoltenVK]
-      excludeSymbols: [ScriptBox2DExt, ScriptModelExt, GraphicsAdapterOpenGL, GraphicsAdapterVulkan]
+      excludeLibs: [gamesys_rig, rig, record, graphics, graphics_vulkan, platform_vulkan, MoltenVK, record_script, record_service, physics, box2d_defold, script_box2d_defold, gamesys_model]
+      excludeSymbols: [GraphicsAdapterOpenGL, GraphicsAdapterVulkan, ScriptRecord, EngineRecord, ScriptBox2DExt, ScriptModelExt]
       symbols: [GraphicsAdapterMetal]
-      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, record_null, graphics_metal]
+      libs: [gamesys_rig_null, rig_null, graphics_metal, physics_3d, gamesys_model_null]
       engineLibs: [platform]
       frameworks: [Metal, IOSurface, QuartzCore]
       linkFlags: []
   x86_64-osx:
     context:
-      excludeLibs: [physics, LinearMath, BulletDynamics, BulletCollision, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, vpx, graphics, graphics_vulkan, platform_vulkan, MoltenVK]
-      excludeSymbols: [ScriptBox2DExt, ScriptModelExt, GraphicsAdapterOpenGL, GraphicsAdapterVulkan]
+      excludeLibs: [gamesys_rig, rig, record, graphics, graphics_vulkan, platform_vulkan, MoltenVK, record_script, record_service, physics, box2d_defold, script_box2d_defold, gamesys_model]
+      excludeSymbols: [GraphicsAdapterOpenGL, GraphicsAdapterVulkan, ScriptRecord, EngineRecord, ScriptBox2DExt, ScriptModelExt]
       symbols: [GraphicsAdapterMetal]
-      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, record_null, graphics_metal]
+      libs: [gamesys_rig_null, rig_null, graphics_metal, physics_3d, gamesys_model_null]
       engineLibs: [platform]
       frameworks: [Metal, IOSurface, QuartzCore]
       linkFlags: []
   x86_64-linux:
     context:
-      excludeLibs: [physics, LinearMath, BulletDynamics, BulletCollision, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, vpx, graphics]
-      excludeSymbols: [ScriptBox2DExt, ScriptModelExt, GraphicsAdapterOpenGL]
-      symbols: [GraphicsAdapterVulkan]
-      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, record_null, platform_vulkan, graphics_vulkan, X11-xcb]
-      dynamicLibs: [vulkan]
+      excludeLibs: [gamesys_rig, rig, record, record_script, record_service, openh264, physics, box2d_defold, script_box2d_defold, gamesys_model, graphics_vulkan, platform_vulkan]
+      excludeSymbols: [ScriptRecord, EngineRecord, ScriptBox2DExt, ScriptModelExt, GraphicsAdapterVulkan]
+      symbols: []
+      libs: [gamesys_rig_null, rig_null, physics_3d, gamesys_model_null, platform]
+      dynamicLibs: []
       linkFlags: []
+      excludeDynamicLibs: [vulkan, X11-xcb]
   arm64-linux:
     context:
-      excludeLibs: [physics, LinearMath, BulletDynamics, BulletCollision, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, vpx, graphics]
-      excludeSymbols: [ScriptBox2DExt, ScriptModelExt, GraphicsAdapterOpenGLES]
-      symbols: [GraphicsAdapterVulkan]
-      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, record_null, platform_vulkan, graphics_vulkan, X11-xcb]
-      dynamicLibs: [vulkan]
+      excludeLibs: [gamesys_rig, rig, record, record_script, record_service, openh264, physics, box2d_defold, script_box2d_defold, gamesys_model, graphics_vulkan, platform_vulkan]
+      excludeSymbols: [ScriptRecord, EngineRecord, ScriptBox2DExt, ScriptModelExt, GraphicsAdapterVulkan]
+      symbols: []
+      libs: [gamesys_rig_null, rig_null, physics_3d, gamesys_model_null, platform]
+      dynamicLibs: []
       linkFlags: []
-  x86-win32:
-    context:
-      excludeLibs: [physics, libLinearMath, libBulletDynamics, libBulletCollision, libbox2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, vpx, platform, graphics]
-      excludeSymbols: [ScriptBox2DExt, ScriptModelExt, GraphicsAdapterOpenGL]
-      symbols: [GraphicsAdapterVulkan]
-      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, record_null, platform_vulkan, graphics_vulkan, vulkan-1]
-      linkFlags: []
+      excludeDynamicLibs: [vulkan, X11-xcb]
   x86_64-win32:
     context:
-      excludeLibs: [physics, libLinearMath, libBulletDynamics, libBulletCollision, libbox2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, vpx, platform, graphics]
-      excludeSymbols: [ScriptBox2DExt, ScriptModelExt, GraphicsAdapterOpenGL]
+      excludeLibs: [gamesys_rig, rig, record, platform, graphics, graphics_dx12, record_script, record_service, physics, libbox2d_defold, script_box2d_defold, gamesys_model]
+      excludeSymbols: [GraphicsAdapterOpenGL, GraphicsAdapterDX12, ScriptRecord, EngineRecord, ScriptBox2DExt, ScriptModelExt]
       symbols: [GraphicsAdapterVulkan]
-      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, record_null, platform_vulkan, graphics_vulkan, vulkan-1]
+      libs: [gamesys_rig_null, rig_null, platform_vulkan, graphics_vulkan, vulkan-1, physics_3d, gamesys_model_null]
       linkFlags: []
   wasm-web:
     context:
-      excludeLibs: [physics, LinearMath, BulletDynamics, BulletCollision, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, vpx]
+      excludeLibs: [gamesys_rig, rig, record, record_script, physics, box2d_defold, script_box2d_defold, gamesys_model]
       excludeJsLibs: []
-      excludeSymbols: [ScriptBox2DExt, ScriptModelExt]
+      excludeSymbols: [ScriptRecord, ScriptBox2DExt, ScriptModelExt]
       symbols: []
-      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, record_null]
+      libs: [gamesys_rig_null, rig_null, physics_3d, gamesys_model_null]
       linkFlags: []
   wasm_pthread-web:
     context:
-      excludeLibs: [physics, LinearMath, BulletDynamics, BulletCollision, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, vpx]
+      excludeLibs: [gamesys_rig, rig, record, record_script, physics, box2d_defold, script_box2d_defold, gamesys_model]
       excludeJsLibs: []
-      excludeSymbols: [ScriptBox2DExt, ScriptModelExt]
+      excludeSymbols: [ScriptRecord, ScriptBox2DExt, ScriptModelExt]
       symbols: []
-      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, record_null]
+      libs: [gamesys_rig_null, rig_null, physics_3d, gamesys_model_null]
+      linkFlags: []
+  armv7-ios:
+    context:
+      excludeLibs: [physics, LinearMath, BulletDynamics, BulletCollision, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, script_bullet3d, record_script]
+      excludeSymbols: [ScriptBox2DExt, ScriptModelExt, ScriptBullet3DExt, ScriptRecord]
+      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null]
+  linux:
+    context:
+      libs: []
+      symbols: []
+      dynamicLibs: []
+      excludeLibs: []
+      excludeSymbols: []
+      excludeDynamicLibs: []
+  x86-win32:
+    context:
+      excludeLibs: [physics, libLinearMath, libBulletDynamics, libBulletCollision, libbox2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, platform, graphics, graphics_dx12, script_bullet3d, record_script, record_service]
+      excludeSymbols: [ScriptBox2DExt, ScriptModelExt, GraphicsAdapterOpenGL, GraphicsAdapterDX12, ScriptBullet3DExt, ScriptRecord, EngineRecord]
+      symbols: [GraphicsAdapterVulkan]
+      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null, platform_vulkan, graphics_vulkan, vulkan-1]
+      linkFlags: []
+  x86_64-ios:
+    context:
+      excludeLibs: [physics, LinearMath, BulletDynamics, BulletCollision, box2d_defold, script_box2d_defold, gamesys_model, gamesys_rig, rig, record, script_bullet3d, record_script]
+      excludeSymbols: [ScriptBox2DExt, ScriptModelExt, ScriptBullet3DExt, ScriptRecord]
+      symbols: []
+      libs: [physics_null, gamesys_rig_null, gamesys_model_null, rig_null]
+      frameworks: []
       linkFlags: []
