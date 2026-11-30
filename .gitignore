@@ -10,3 +10,6 @@ Thumbs.db
 builtins
 /.vscode
 /.editor_settings
+.sublime
+.claude
+AGENTS.md
