@@ -98,6 +98,33 @@ static void FormatMetalVersion(id<MTLDevice> device, char* buffer, size_t buffer
     }
 }
 
+// Builds the Metal Shading Language version, e.g. "MSL 3.2". The default
+// compile options carry the newest version the OS supports. MTLLanguageVersion
+// packs it as (major << 16) | minor, so newer versions decode without a newer SDK.
+static bool FormatMetalShaderLevel(char* buffer, size_t buffer_size)
+{
+    MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+    if (!options)
+    {
+        return false;
+    }
+
+    const uint32_t language_version = (uint32_t) [options languageVersion];
+#if !__has_feature(objc_arc)
+    [options release];
+#endif
+
+    const uint32_t major = language_version >> 16;
+    const uint32_t minor = language_version & 0xFFFF;
+    if (major == 0)
+    {
+        return false;
+    }
+
+    snprintf(buffer, buffer_size, "MSL %u.%u", major, minor);
+    return true;
+}
+
 extern "C" bool SentinelPushMetalGpuInfo(lua_State* L, bool push_api_fields)
 {
     @autoreleasepool
@@ -123,6 +150,13 @@ extern "C" bool SentinelPushMetalGpuInfo(lua_State* L, bool push_api_fields)
         PushStringField(L, "name", name_utf8);
         PushStringField(L, "renderer", name_utf8);
         PushStringField(L, "vendor_name", InferVendorName(name));
+
+        // Also for Vulkan: MoltenVK translates shaders to MSL.
+        char shader_level[32];
+        if (FormatMetalShaderLevel(shader_level, sizeof(shader_level)))
+        {
+            PushStringField(L, "graphics_shader_level", shader_level);
+        }
 
         if ([device respondsToSelector:@selector(registryID)])
         {
