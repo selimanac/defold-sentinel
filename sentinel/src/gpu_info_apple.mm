@@ -2,7 +2,7 @@
 
 #include <stdio.h>
 
-#if defined(DM_PLATFORM_OSX)
+#if defined(DM_PLATFORM_OSX) || defined(DM_PLATFORM_IOS)
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -51,7 +51,7 @@ static const char* InferVendorName(NSString* name)
     return 0;
 }
 
-extern "C" bool SentinelPushMacOSMetalGpuInfo(lua_State* L, bool push_api_fields)
+extern "C" bool SentinelPushMetalGpuInfo(lua_State* L, bool push_api_fields)
 {
     @autoreleasepool
     {
@@ -69,6 +69,8 @@ extern "C" bool SentinelPushMacOSMetalGpuInfo(lua_State* L, bool push_api_fields
             PushStringField(L, "api_type", "Metal");
             PushStringField(L, "version", "Metal");
         }
+        // Metal device names are e.g. "Apple M2", "AMD Radeon Pro 5500M",
+        // "Apple A16 GPU".
         PushStringField(L, "name", name_utf8);
         PushStringField(L, "renderer", name_utf8);
         PushStringField(L, "vendor_name", InferVendorName(name));
@@ -94,7 +96,7 @@ extern "C" bool SentinelPushMacOSMetalGpuInfo(lua_State* L, bool push_api_fields
     }
 }
 #else
-extern "C" bool SentinelPushMacOSMetalGpuInfo(lua_State* L, bool push_api_fields)
+extern "C" bool SentinelPushMetalGpuInfo(lua_State* L, bool push_api_fields)
 {
     return false;
 }

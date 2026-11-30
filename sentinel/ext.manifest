@@ -7,6 +7,18 @@ platforms:
     arm64-osx:
         context:
             frameworks: ["Foundation", "Metal", "OpenGL"]
+    arm64-ios:
+        context:
+            frameworks: ["Foundation", "Metal"]
+    x86_64-ios:
+        context:
+            frameworks: ["Foundation", "Metal"]
+    armv7-android:
+        context:
+            libs: ["dl"]
+    arm64-android:
+        context:
+            libs: ["dl"]
     x86_64-win32:
         context:
             libs: ["advapi32", "dxgi", "opengl32"]

@@ -216,11 +216,15 @@ if gpu_info then
 end
 ```
 
-Whenever `get_gpu_info()` returns a table, `name` is a non-empty string. Per platform:
+Whenever `get_gpu_info()` returns a table, `name` and `renderer` are non-empty strings. `get_gpu_info()` and `get_device_info()` collect their data on the first call and cache it, so calling them every frame (e.g. from a debug overlay) is cheap. Each call returns a fresh copy, and `get_device_info().free_memory` is always read live. Per platform:
 
-- **Windows**: OpenGL strings, or DXGI adapter description/IDs/dedicated memory.
-- **macOS**: OpenGL strings, or the Metal default device.
-- **Linux**: OpenGL strings (`glGetString`, resolved at runtime) or a Vulkan physical-device query (name, IDs, API and driver version), depending on the active backend. Missing fields are then filled from `/sys/class/drm`: PCI IDs, kernel `driver`, `/sys/module/<driver>/version` and, as a last resort, a name from `pci.ids`. On multi-GPU systems, the DRM card matching the active adapter is preferred, then the `boot_vga` card. No GL or Vulkan library is linked; nothing is loaded that the engine has not already loaded.
+The active graphics backend is queried first, then missing fields are filled from the OS. No GL or Vulkan library is linked: GL and Vulkan entry points are resolved at runtime from what the engine already loaded.
+
+- **Windows**: OpenGL strings or a Vulkan physical-device query, depending on the backend. Then the DXGI adapter matching that GPU (by vendor/device ID) fills IDs, dedicated `memory_size` and the user-mode `driver_version`. DirectX uses the default DXGI adapter.
+- **macOS / iOS**: OpenGL (ES) strings, or the Metal default device for Metal and Vulkan (MoltenVK).
+- **Linux**: OpenGL strings or a Vulkan physical-device query (name, IDs, API and driver version). Missing fields come from `/sys/class/drm`: PCI IDs, kernel `driver`, `/sys/module/<driver>/version` and, as a last resort, a name from `pci.ids`. On multi-GPU systems, the DRM card matching the active adapter is preferred, then the `boot_vga` card.
+- **Android**: OpenGL ES strings or a Vulkan physical-device query.
+- **HTML5**: WebGL vendor/renderer from a short-lived WebGL context (works for the WebGL and WebGPU backends). Chromium and Safari need `WEBGL_debug_renderer_info` for the real renderer; Firefox returns a bucketed name such as `"Intel(R) HD Graphics 400, or similar"`. `api_type` is `"WebGL"` or `"WebGPU"`.
 
 Events include normalized Sentry GPU data in `contexts.gpu`, including `name`, `vendor_name`, `vendor_id`, `id`, `device_id`, `version`, `driver_version`, `api_type`, `memory_size`, `max_texture_size`, `supports_compute_shaders`, and `supports_draw_call_instancing` when available.
 
@@ -232,7 +236,14 @@ Sentinel only adds low-cardinality GPU tags: `gpu.api_type`, `gpu.vendor_name`, 
 
 By default, Sentinel collects best-effort desktop CPU/RAM information through `sentinel_native.get_device_info()` during `sentry.init()` and attaches it to every event as `contexts.device`.
 
-Device fields follow Sentry's device context schema when available: `arch`, `memory_size`, `free_memory`, `processor_count`, `cpu_description`, and `processor_frequency`. `memory_size` and `free_memory` are bytes. Static fields are cached during init; `free_memory` is refreshed when each event is created, so previous native-crash reports contain current startup memory rather than historical crash-time memory.
+Device fields follow Sentry's device context schema when available: `arch`, `memory_size`, `free_memory`, `processor_count`, `cpu_description`, and `processor_frequency`. Availability differs per platform:
+
+- **Windows, macOS, Linux**: all fields.
+- **Android**: all fields. `cpu_description` comes from `/proc/cpuinfo` or the SoC system properties (e.g. `"QTI SM8550"`), and `processor_frequency` is the highest core's maximum frequency.
+- **iOS**: `arch`, `cpu_description` (CPU brand string, or the model identifier such as `"iPhone15,2"`), `processor_count`, `memory_size`, `free_memory`.
+- **HTML5**: `arch` (`"wasm"`), `processor_count`, and `memory_size` only where `navigator.deviceMemory` exists (Chromium). Browsers expose no CPU name or free memory.
+
+Only `get_gpu_info().name`/`renderer` are guaranteed; check other fields for `nil`. `memory_size` and `free_memory` are bytes. Static fields are cached during init; `free_memory` is refreshed when each event is created, so previous native-crash reports contain current startup memory rather than historical crash-time memory.
 
 Sentinel does not add CPU/RAM tags. Set `collect_device_info = false` to disable this collection.
 

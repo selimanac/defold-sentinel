@@ -9,6 +9,7 @@
 #include <dmsdk/graphics/graphics.h>
 
 #include <assert.h>
+#include <ctype.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -18,22 +19,50 @@
 #include <windows.h>
 #include <GL/gl.h>
 #include <dxgi.h>
-#elif defined(DM_PLATFORM_LINUX)
+#elif defined(DM_PLATFORM_LINUX) || defined(DM_PLATFORM_ANDROID)
 #include <dirent.h>
 #include <dlfcn.h>
-#include <strings.h>
-#include <stdio.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#if defined(DM_PLATFORM_ANDROID)
+#include <sys/system_properties.h>
+#endif
 #elif defined(DM_PLATFORM_OSX)
 #include <mach/mach.h>
 #include <mach/mach_host.h>
 #include <OpenGL/gl3.h>
 #include <sys/sysctl.h>
+#elif defined(DM_PLATFORM_IOS)
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach/mach_host.h>
+#include <sys/sysctl.h>
 #endif
 
-#if defined(DM_PLATFORM_OSX)
-extern "C" bool SentinelPushMacOSMetalGpuInfo(lua_State* L, bool push_api_fields);
+// Platform groups.
+#if defined(DM_PLATFORM_LINUX) || defined(DM_PLATFORM_ANDROID) || defined(DM_PLATFORM_WINDOWS)
+#define SENTINEL_HAS_VULKAN_QUERY 1
+#endif
+#if defined(DM_PLATFORM_LINUX) || defined(DM_PLATFORM_ANDROID) || defined(DM_PLATFORM_IOS)
+#define SENTINEL_HAS_DLSYM_GL 1
+#endif
+#if defined(DM_PLATFORM_OSX) || defined(DM_PLATFORM_IOS)
+#define SENTINEL_HAS_APPLE 1
+#endif
+#if defined(DM_PLATFORM_LINUX) || defined(DM_PLATFORM_ANDROID)
+#define SENTINEL_HAS_PROCFS 1
+#endif
+
+#if defined(SENTINEL_HAS_APPLE)
+// gpu_info_apple.mm
+extern "C" bool SentinelPushMetalGpuInfo(lua_State* L, bool push_api_fields);
+#endif
+
+#if defined(DM_PLATFORM_HTML5)
+// lib/web/library_sentinel.js
+extern "C" int SentinelWebGetGpuInfo(char* buffer, int buffer_size);
+extern "C" int SentinelWebGetProcessorCount();
+extern "C" double SentinelWebGetDeviceMemoryGB();
 #endif
 
 #if defined(DM_PLATFORM_WINDOWS)
@@ -43,6 +72,10 @@ extern "C" bool SentinelPushMacOSMetalGpuInfo(lua_State* L, bool push_api_fields
 #define GL_SHADING_LANGUAGE_VERSION 0x8B8C
 #endif
 #endif
+
+// ---------------------------------------------------------------------------
+// Lua table helpers. All push into the table at the top of the stack.
+// ---------------------------------------------------------------------------
 
 static void PushStringField(lua_State* L, const char* key, const char* value)
 {
@@ -71,20 +104,6 @@ static void PushNumberField(lua_State* L, const char* key, double value)
     }
 }
 
-#if defined(DM_PLATFORM_WINDOWS)
-static void PushHexField(lua_State* L, const char* key, uint32_t value, uint32_t width)
-{
-    if (value == 0)
-    {
-        return;
-    }
-
-    char buffer[32];
-    snprintf(buffer, sizeof(buffer), "0x%0*x", width, value);
-    PushStringField(L, key, buffer);
-}
-#endif
-
 static bool HasField(lua_State* L, const char* key)
 {
     lua_getfield(L, -1, key);
@@ -100,6 +119,28 @@ static void PushStringFieldIfMissing(lua_State* L, const char* key, const char* 
         PushStringField(L, key, value);
     }
 }
+
+// PCI-style IDs are always formatted as "0x%04x" so all platforms agree.
+static void FormatPciId(uint32_t value, char* buffer, size_t buffer_size)
+{
+    snprintf(buffer, buffer_size, "0x%04x", value);
+}
+
+static void PushPciIdFieldIfMissing(lua_State* L, const char* key, uint32_t value)
+{
+    if (value == 0)
+    {
+        return;
+    }
+
+    char buffer[16];
+    FormatPciId(value, buffer, sizeof(buffer));
+    PushStringFieldIfMissing(L, key, buffer);
+}
+
+// ---------------------------------------------------------------------------
+// Vendor helpers
+// ---------------------------------------------------------------------------
 
 static const char* VendorIdToName(uint32_t vendor_id)
 {
@@ -117,6 +158,12 @@ static const char* VendorIdToName(uint32_t vendor_id)
             return "ARM";
         case 0x5143:
             return "Qualcomm";
+        case 0x1010:
+            return "Imagination";
+        case 0x144D:
+            return "Samsung";
+        case 0x14E4:
+            return "Broadcom";
         case 0x1AF4:
             return "VirtIO";
         case 0x15AD:
@@ -128,368 +175,6 @@ static const char* VendorIdToName(uint32_t vendor_id)
     }
 }
 
-static const char* AdapterFamilyToApiType(dmGraphics::AdapterFamily family)
-{
-    switch (family)
-    {
-        case dmGraphics::ADAPTER_FAMILY_OPENGL:
-            return "OpenGL";
-        case dmGraphics::ADAPTER_FAMILY_OPENGLES:
-            return "OpenGL ES";
-        case dmGraphics::ADAPTER_FAMILY_VULKAN:
-            return "Vulkan";
-        case dmGraphics::ADAPTER_FAMILY_DIRECTX:
-            return "DirectX 12";
-        case dmGraphics::ADAPTER_FAMILY_METAL:
-            return "Metal";
-        case dmGraphics::ADAPTER_FAMILY_WEBGPU:
-            return "WebGPU";
-        default:
-            return 0;
-    }
-}
-
-#if defined(DM_PLATFORM_WINDOWS) || defined(DM_PLATFORM_OSX)
-static bool CollectOpenGLGpuInfo(lua_State* L, dmGraphics::AdapterFamily family)
-{
-    const char* api_type = AdapterFamilyToApiType(family);
-    if (api_type)
-    {
-        PushStringField(L, "api_type", api_type);
-    }
-
-    const char* renderer                 = (const char*)glGetString(GL_RENDERER);
-    const char* version                  = (const char*)glGetString(GL_VERSION);
-    const char* vendor                   = (const char*)glGetString(GL_VENDOR);
-    const char* shading_language_version = (const char*)glGetString(GL_SHADING_LANGUAGE_VERSION);
-
-    PushStringField(L, "name", renderer);
-    PushStringField(L, "renderer", renderer);
-    PushStringField(L, "version", version);
-    PushStringField(L, "vendor_name", vendor);
-    PushStringField(L, "graphics_shader_level", shading_language_version);
-
-    return renderer || version || vendor || shading_language_version;
-}
-#endif
-
-#if defined(DM_PLATFORM_OSX)
-static bool ReadSysctlString(const char* name, char* buffer, size_t buffer_size)
-{
-    if (!buffer || buffer_size == 0)
-    {
-        return false;
-    }
-
-    size_t size = buffer_size;
-    if (sysctlbyname(name, buffer, &size, 0, 0) != 0 || size == 0)
-    {
-        buffer[0] = '\0';
-        return false;
-    }
-
-    buffer[buffer_size - 1] = '\0';
-    return buffer[0] != '\0';
-}
-
-static bool ReadSysctlInt(const char* name, int* value)
-{
-    size_t size = sizeof(*value);
-    return value && sysctlbyname(name, value, &size, 0, 0) == 0;
-}
-
-static bool ReadSysctlUInt64(const char* name, uint64_t* value)
-{
-    size_t size = sizeof(*value);
-    return value && sysctlbyname(name, value, &size, 0, 0) == 0;
-}
-
-static uint64_t GetMacOSFreeMemoryBytes()
-{
-    mach_port_t host = mach_host_self();
-    vm_size_t page_size = 0;
-    if (host_page_size(host, &page_size) != KERN_SUCCESS || page_size == 0)
-    {
-        mach_port_deallocate(mach_task_self(), host);
-        return 0;
-    }
-
-    vm_statistics64_data_t vm_stat;
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm_stat, &count) != KERN_SUCCESS)
-    {
-        mach_port_deallocate(mach_task_self(), host);
-        return 0;
-    }
-
-    uint64_t pages = (uint64_t)vm_stat.free_count + (uint64_t)vm_stat.inactive_count + (uint64_t)vm_stat.speculative_count;
-    uint64_t bytes = pages * (uint64_t)page_size;
-    mach_port_deallocate(mach_task_self(), host);
-    return bytes;
-}
-
-static bool CollectMacOSDeviceInfo(lua_State* L)
-{
-    bool has_values = false;
-
-    char arch[128];
-    if (ReadSysctlString("hw.machine", arch, sizeof(arch)))
-    {
-        PushStringField(L, "arch", arch);
-        has_values = true;
-    }
-
-    char cpu_description[256];
-    if (ReadSysctlString("machdep.cpu.brand_string", cpu_description, sizeof(cpu_description)) ||
-        ReadSysctlString("hw.model", cpu_description, sizeof(cpu_description)))
-    {
-        PushStringField(L, "cpu_description", cpu_description);
-        has_values = true;
-    }
-
-    int logical_cpu = 0;
-    if (ReadSysctlInt("hw.logicalcpu", &logical_cpu))
-    {
-        PushIntegerField(L, "processor_count", logical_cpu);
-        has_values = true;
-    }
-
-    uint64_t memory_size = 0;
-    if (ReadSysctlUInt64("hw.memsize", &memory_size))
-    {
-        PushNumberField(L, "memory_size", (double)memory_size);
-        has_values = true;
-    }
-
-    uint64_t cpu_frequency = 0;
-    if (ReadSysctlUInt64("hw.cpufrequency", &cpu_frequency) && cpu_frequency > 0)
-    {
-        PushNumberField(L, "processor_frequency", (double)(cpu_frequency / 1000000ULL));
-        has_values = true;
-    }
-
-    uint64_t free_memory = GetMacOSFreeMemoryBytes();
-    if (free_memory > 0)
-    {
-        PushNumberField(L, "free_memory", (double)free_memory);
-        has_values = true;
-    }
-
-    return has_values;
-}
-#endif
-
-#if defined(DM_PLATFORM_WINDOWS)
-static bool WideToUtf8(const wchar_t* source, char* buffer, int buffer_size)
-{
-    if (!source || !buffer || buffer_size <= 0)
-    {
-        return false;
-    }
-
-    int length = WideCharToMultiByte(CP_UTF8, 0, source, -1, buffer, buffer_size, 0, 0);
-    if (length <= 0)
-    {
-        buffer[0] = '\0';
-        return false;
-    }
-
-    buffer[buffer_size - 1] = '\0';
-    return true;
-}
-
-static bool CollectWindowsDxgiGpuInfo(lua_State* L, bool set_api_type)
-{
-    IDXGIFactory1* factory = 0;
-    HRESULT hr             = CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory);
-    if (FAILED(hr) || !factory)
-    {
-        return false;
-    }
-
-    bool has_values = false;
-    for (UINT i = 0;; ++i)
-    {
-        IDXGIAdapter1* adapter = 0;
-        hr                     = factory->EnumAdapters1(i, &adapter);
-        if (hr == DXGI_ERROR_NOT_FOUND)
-        {
-            break;
-        }
-        if (FAILED(hr) || !adapter)
-        {
-            continue;
-        }
-
-        DXGI_ADAPTER_DESC1 desc;
-        memset(&desc, 0, sizeof(desc));
-        hr = adapter->GetDesc1(&desc);
-        if (SUCCEEDED(hr) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0)
-        {
-            char name[256];
-            if (WideToUtf8(desc.Description, name, sizeof(name)))
-            {
-                PushStringField(L, "name", name);
-                PushStringField(L, "renderer", name);
-            }
-            if (set_api_type)
-            {
-                PushStringField(L, "api_type", "DirectX 12");
-            }
-            const char* vendor_name = VendorIdToName(desc.VendorId);
-            PushStringField(L, "vendor_name", vendor_name ? vendor_name : "Unknown");
-            PushHexField(L, "vendor_id", desc.VendorId, 4);
-            PushHexField(L, "device_id", desc.DeviceId, 4);
-            PushHexField(L, "id", desc.DeviceId, 4);
-            PushIntegerField(L, "memory_size", (lua_Integer)(desc.DedicatedVideoMemory / (1024ULL * 1024ULL)));
-            has_values = true;
-            adapter->Release();
-            break;
-        }
-
-        adapter->Release();
-    }
-
-    factory->Release();
-    return has_values;
-}
-
-static const char* WindowsProcessorArchitectureToString(WORD architecture)
-{
-    switch (architecture)
-    {
-        case PROCESSOR_ARCHITECTURE_AMD64:
-            return "x86_64";
-        case PROCESSOR_ARCHITECTURE_ARM:
-            return "arm";
-        case PROCESSOR_ARCHITECTURE_ARM64:
-            return "arm64";
-        case PROCESSOR_ARCHITECTURE_INTEL:
-            return "x86";
-        case PROCESSOR_ARCHITECTURE_IA64:
-            return "ia64";
-        default:
-            return 0;
-    }
-}
-
-static bool ReadWindowsRegistryString(HKEY key, const char* name, char* buffer, DWORD buffer_size)
-{
-    DWORD type = 0;
-    DWORD size = buffer_size;
-    LONG result = RegQueryValueExA(key, name, 0, &type, (LPBYTE)buffer, &size);
-    if (result != ERROR_SUCCESS || type != REG_SZ || size == 0)
-    {
-        if (buffer_size > 0)
-        {
-            buffer[0] = '\0';
-        }
-        return false;
-    }
-
-    buffer[buffer_size - 1] = '\0';
-    return buffer[0] != '\0';
-}
-
-static bool ReadWindowsRegistryDword(HKEY key, const char* name, DWORD* value)
-{
-    DWORD type = 0;
-    DWORD size = sizeof(*value);
-    return value && RegQueryValueExA(key, name, 0, &type, (LPBYTE)value, &size) == ERROR_SUCCESS && type == REG_DWORD;
-}
-
-static bool CollectWindowsDeviceInfo(lua_State* L)
-{
-    bool has_values = false;
-
-    MEMORYSTATUSEX memory_status;
-    memset(&memory_status, 0, sizeof(memory_status));
-    memory_status.dwLength = sizeof(memory_status);
-    if (GlobalMemoryStatusEx(&memory_status))
-    {
-        PushNumberField(L, "memory_size", (double)memory_status.ullTotalPhys);
-        PushNumberField(L, "free_memory", (double)memory_status.ullAvailPhys);
-        has_values = true;
-    }
-
-    SYSTEM_INFO system_info;
-    memset(&system_info, 0, sizeof(system_info));
-    GetNativeSystemInfo(&system_info);
-    PushStringField(L, "arch", WindowsProcessorArchitectureToString(system_info.wProcessorArchitecture));
-    PushIntegerField(L, "processor_count", (lua_Integer)system_info.dwNumberOfProcessors);
-    has_values = has_values || system_info.dwNumberOfProcessors > 0 || WindowsProcessorArchitectureToString(system_info.wProcessorArchitecture) != 0;
-
-    HKEY cpu_key = 0;
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0, KEY_QUERY_VALUE, &cpu_key) == ERROR_SUCCESS)
-    {
-        char cpu_description[256];
-        if (ReadWindowsRegistryString(cpu_key, "ProcessorNameString", cpu_description, sizeof(cpu_description)))
-        {
-            PushStringField(L, "cpu_description", cpu_description);
-            has_values = true;
-        }
-
-        DWORD mhz = 0;
-        if (ReadWindowsRegistryDword(cpu_key, "~MHz", &mhz))
-        {
-            PushIntegerField(L, "processor_frequency", (lua_Integer)mhz);
-            has_values = true;
-        }
-
-        RegCloseKey(cpu_key);
-    }
-
-    return has_values;
-}
-#endif
-
-#if defined(DM_PLATFORM_LINUX)
-static bool ReadFirstLine(const char* path, char* buffer, int buffer_size)
-{
-    FILE* file = fopen(path, "r");
-    if (!file)
-    {
-        return false;
-    }
-
-    bool ok = fgets(buffer, buffer_size, file) != 0;
-    fclose(file);
-    if (!ok)
-    {
-        return false;
-    }
-
-    size_t length = strlen(buffer);
-    while (length > 0 && (buffer[length - 1] == '\n' || buffer[length - 1] == '\r'))
-    {
-        buffer[--length] = '\0';
-    }
-    return length > 0;
-}
-
-static char* TrimLeft(char* value)
-{
-    while (value && (*value == ' ' || *value == '\t'))
-    {
-        ++value;
-    }
-    return value;
-}
-
-static void TrimRight(char* value)
-{
-    if (!value)
-    {
-        return;
-    }
-
-    size_t length = strlen(value);
-    while (length > 0 && (value[length - 1] == '\n' || value[length - 1] == '\r' || value[length - 1] == ' ' || value[length - 1] == '\t'))
-    {
-        value[--length] = '\0';
-    }
-}
-
 static bool ContainsNoCase(const char* haystack, const char* needle)
 {
     if (!haystack || !needle || needle[0] == '\0')
@@ -497,10 +182,16 @@ static bool ContainsNoCase(const char* haystack, const char* needle)
         return false;
     }
 
-    size_t needle_length = strlen(needle);
     for (const char* h = haystack; *h != '\0'; ++h)
     {
-        if (strncasecmp(h, needle, needle_length) == 0)
+        const char* a = h;
+        const char* b = needle;
+        while (*a != '\0' && *b != '\0' && tolower((unsigned char)*a) == tolower((unsigned char)*b))
+        {
+            ++a;
+            ++b;
+        }
+        if (*b == '\0')
         {
             return true;
         }
@@ -508,8 +199,8 @@ static bool ContainsNoCase(const char* haystack, const char* needle)
     return false;
 }
 
-// Best-effort PCI vendor ID from a GL vendor/renderer string, used to pick the
-// matching DRM card on multi-GPU systems.
+// Best-effort PCI vendor ID from a GL vendor/renderer string. Used to match
+// the GL adapter against DXGI/DRM adapters on multi-GPU systems.
 static uint32_t InferVendorIdFromString(const char* value)
 {
     if (ContainsNoCase(value, "NVIDIA") || ContainsNoCase(value, "GeForce") || ContainsNoCase(value, "Quadro"))
@@ -524,38 +215,69 @@ static uint32_t InferVendorIdFromString(const char* value)
     {
         return 0x8086;
     }
+    if (ContainsNoCase(value, "Adreno") || ContainsNoCase(value, "Qualcomm"))
+    {
+        return 0x5143;
+    }
+    if (ContainsNoCase(value, "Mali"))
+    {
+        return 0x13B5;
+    }
+    if (ContainsNoCase(value, "PowerVR"))
+    {
+        return 0x1010;
+    }
+    if (ContainsNoCase(value, "Apple"))
+    {
+        return 0x106B;
+    }
     return 0;
 }
 
-static void FormatPciId(uint32_t value, char* buffer, size_t buffer_size)
+static const char* AdapterFamilyToApiType(dmGraphics::AdapterFamily family)
 {
-    snprintf(buffer, buffer_size, "0x%04x", value);
+    switch (family)
+    {
+#if defined(DM_PLATFORM_HTML5)
+        // Defold reports WebGL as the OpenGL family on web.
+        case dmGraphics::ADAPTER_FAMILY_OPENGL:
+        case dmGraphics::ADAPTER_FAMILY_OPENGLES:
+            return "WebGL";
+#else
+        case dmGraphics::ADAPTER_FAMILY_OPENGL:
+            return "OpenGL";
+        case dmGraphics::ADAPTER_FAMILY_OPENGLES:
+            return "OpenGL ES";
+#endif
+        case dmGraphics::ADAPTER_FAMILY_VULKAN:
+            return "Vulkan";
+        case dmGraphics::ADAPTER_FAMILY_DIRECTX:
+            return "DirectX 12";
+        case dmGraphics::ADAPTER_FAMILY_METAL:
+            return "Metal";
+        case dmGraphics::ADAPTER_FAMILY_WEBGPU:
+            return "WebGPU";
+        default:
+            return 0;
+    }
 }
 
-// --- OpenGL -----------------------------------------------------------------
-// glGetString is resolved at runtime from the already-loaded libGL so the
-// extension does not need to link against it.
+static bool IsGLFamily(dmGraphics::AdapterFamily family)
+{
+    return family == dmGraphics::ADAPTER_FAMILY_OPENGL || family == dmGraphics::ADAPTER_FAMILY_OPENGLES;
+}
+
+// ---------------------------------------------------------------------------
+// OpenGL / OpenGL ES / WebGL strings
+// ---------------------------------------------------------------------------
 
 #define SENTINEL_GL_VENDOR                   0x1F00
 #define SENTINEL_GL_RENDERER                 0x1F01
 #define SENTINEL_GL_VERSION                  0x1F02
 #define SENTINEL_GL_SHADING_LANGUAGE_VERSION 0x8B8C
 
-typedef const unsigned char* (*SentinelGlGetStringFn)(unsigned int name);
-
-static bool CollectLinuxOpenGLGpuInfo(lua_State* L, uint32_t* out_vendor_id)
+static bool PushGLStrings(lua_State* L, const char* vendor, const char* renderer, const char* version, const char* shading_language_version, uint32_t* out_vendor_id)
 {
-    SentinelGlGetStringFn gl_get_string = (SentinelGlGetStringFn)dlsym(RTLD_DEFAULT, "glGetString");
-    if (!gl_get_string)
-    {
-        return false;
-    }
-
-    const char* renderer                 = (const char*)gl_get_string(SENTINEL_GL_RENDERER);
-    const char* version                  = (const char*)gl_get_string(SENTINEL_GL_VERSION);
-    const char* vendor                   = (const char*)gl_get_string(SENTINEL_GL_VENDOR);
-    const char* shading_language_version = (const char*)gl_get_string(SENTINEL_GL_SHADING_LANGUAGE_VERSION);
-
     PushStringField(L, "name", renderer);
     PushStringField(L, "renderer", renderer);
     PushStringField(L, "version", version);
@@ -571,21 +293,87 @@ static bool CollectLinuxOpenGLGpuInfo(lua_State* L, uint32_t* out_vendor_id)
         }
     }
 
-    return renderer || version || vendor || shading_language_version;
+    return (renderer && renderer[0]) || (version && version[0]) || (vendor && vendor[0]) || (shading_language_version && shading_language_version[0]);
 }
 
-// --- Vulkan -----------------------------------------------------------------
+#if defined(DM_PLATFORM_WINDOWS) || defined(DM_PLATFORM_OSX)
+// Windows and macOS link the GL library directly (see ext.manifest).
+static bool CollectLinkedGLGpuInfo(lua_State* L, uint32_t* out_vendor_id)
+{
+    return PushGLStrings(L,
+                         (const char*)glGetString(GL_VENDOR),
+                         (const char*)glGetString(GL_RENDERER),
+                         (const char*)glGetString(GL_VERSION),
+                         (const char*)glGetString(GL_SHADING_LANGUAGE_VERSION),
+                         out_vendor_id);
+}
+#endif
+
+#if defined(SENTINEL_HAS_DLSYM_GL)
+// glGetString is resolved at runtime from the GL library the engine already
+// loaded, so the extension does not link against it.
+typedef const unsigned char* (*SentinelGlGetStringFn)(unsigned int name);
+
+static bool CollectDlsymGLGpuInfo(lua_State* L, uint32_t* out_vendor_id)
+{
+    SentinelGlGetStringFn gl_get_string = (SentinelGlGetStringFn)dlsym(RTLD_DEFAULT, "glGetString");
+#if defined(DM_PLATFORM_ANDROID)
+    void* library = 0;
+    if (!gl_get_string)
+    {
+        library = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
+        if (library)
+        {
+            gl_get_string = (SentinelGlGetStringFn)dlsym(library, "glGetString");
+        }
+    }
+#endif
+
+    bool has_values = false;
+    if (gl_get_string)
+    {
+        has_values = PushGLStrings(L,
+                                   (const char*)gl_get_string(SENTINEL_GL_VENDOR),
+                                   (const char*)gl_get_string(SENTINEL_GL_RENDERER),
+                                   (const char*)gl_get_string(SENTINEL_GL_VERSION),
+                                   (const char*)gl_get_string(SENTINEL_GL_SHADING_LANGUAGE_VERSION),
+                                   out_vendor_id);
+    }
+
+#if defined(DM_PLATFORM_ANDROID)
+    if (library)
+    {
+        dlclose(library);
+    }
+#endif
+    return has_values;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Vulkan physical-device query (Linux, Android, Windows)
+//
 // Minimal local declarations so no Vulkan headers or link dependency are
-// needed. The loader is only used if the engine already has it loaded.
+// needed. Only used when the engine runs the Vulkan backend, so the loader is
+// already loaded by the engine.
+// ---------------------------------------------------------------------------
+
+#if defined(SENTINEL_HAS_VULKAN_QUERY)
+
+#if defined(DM_PLATFORM_WINDOWS)
+#define SENTINEL_VKAPI __stdcall
+#else
+#define SENTINEL_VKAPI
+#endif
 
 typedef struct SentinelVkInstance_T*       SentinelVkInstance;
 typedef struct SentinelVkPhysicalDevice_T* SentinelVkPhysicalDevice;
-typedef void (*SentinelVkVoidFunction)(void);
-typedef SentinelVkVoidFunction (*SentinelVkGetInstanceProcAddrFn)(SentinelVkInstance instance, const char* name);
-typedef int32_t (*SentinelVkCreateInstanceFn)(const void* create_info, const void* allocator, SentinelVkInstance* instance);
-typedef void (*SentinelVkDestroyInstanceFn)(SentinelVkInstance instance, const void* allocator);
-typedef int32_t (*SentinelVkEnumeratePhysicalDevicesFn)(SentinelVkInstance instance, uint32_t* count, SentinelVkPhysicalDevice* devices);
-typedef void (*SentinelVkGetPhysicalDevicePropertiesFn)(SentinelVkPhysicalDevice device, void* properties);
+typedef void(SENTINEL_VKAPI* SentinelVkVoidFunction)(void);
+typedef SentinelVkVoidFunction(SENTINEL_VKAPI* SentinelVkGetInstanceProcAddrFn)(SentinelVkInstance instance, const char* name);
+typedef int32_t(SENTINEL_VKAPI* SentinelVkCreateInstanceFn)(const void* create_info, const void* allocator, SentinelVkInstance* instance);
+typedef void(SENTINEL_VKAPI* SentinelVkDestroyInstanceFn)(SentinelVkInstance instance, const void* allocator);
+typedef int32_t(SENTINEL_VKAPI* SentinelVkEnumeratePhysicalDevicesFn)(SentinelVkInstance instance, uint32_t* count, SentinelVkPhysicalDevice* devices);
+typedef void(SENTINEL_VKAPI* SentinelVkGetPhysicalDevicePropertiesFn)(SentinelVkPhysicalDevice device, void* properties);
 
 #define SENTINEL_VK_STRUCTURE_TYPE_APPLICATION_INFO     0
 #define SENTINEL_VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO 1
@@ -632,34 +420,71 @@ struct SentinelVkPhysicalDeviceProperties
     uint64_t remainder[256];
 };
 
-static void FormatVulkanDriverVersion(uint32_t vendor_id, uint32_t version, char* buffer, size_t buffer_size)
+struct SentinelVulkanDevice
 {
-    if (vendor_id == 0x10DE)
+    char     name[256];
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint32_t api_version;
+    uint32_t driver_version;
+};
+
+// Resolves vkGetInstanceProcAddr. `out_module` receives a handle the caller
+// must release with ReleaseVulkanLoader (may be null).
+static SentinelVkGetInstanceProcAddrFn ResolveVulkanLoader(void** out_module)
+{
+    *out_module = 0;
+#if defined(DM_PLATFORM_WINDOWS)
+    HMODULE module = GetModuleHandleA("vulkan-1.dll");
+    if (!module)
     {
-        // NVIDIA packs the driver version as 10.8.8.6 bits.
-        snprintf(buffer, buffer_size, "%u.%u.%02u", (version >> 22) & 0x3FF, (version >> 14) & 0xFF, (version >> 6) & 0xFF);
-        return;
+        module      = LoadLibraryA("vulkan-1.dll");
+        *out_module = (void*)module;
+    }
+    return module ? (SentinelVkGetInstanceProcAddrFn)GetProcAddress(module, "vkGetInstanceProcAddr") : 0;
+#else
+    SentinelVkGetInstanceProcAddrFn fn = (SentinelVkGetInstanceProcAddrFn)dlsym(RTLD_DEFAULT, "vkGetInstanceProcAddr");
+    if (fn)
+    {
+        return fn;
     }
 
-    snprintf(buffer, buffer_size, "%u.%u.%u", (version >> 22) & 0x7F, (version >> 12) & 0x3FF, version & 0xFFF);
-}
-
-static bool CollectLinuxVulkanGpuInfo(lua_State* L, uint32_t* out_vendor_id, uint32_t* out_device_id)
-{
-    void* library = 0;
-    SentinelVkGetInstanceProcAddrFn get_instance_proc_addr = (SentinelVkGetInstanceProcAddrFn)dlsym(RTLD_DEFAULT, "vkGetInstanceProcAddr");
-    if (!get_instance_proc_addr)
+    static const char* names[] = { "libvulkan.so.1", "libvulkan.so", 0 };
+    for (int i = 0; names[i] != 0; ++i)
     {
-        // RTLD_NOLOAD: only succeeds if the engine already loaded the loader.
-        library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD);
-        if (library)
+        void* module = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+        if (module)
         {
-            get_instance_proc_addr = (SentinelVkGetInstanceProcAddrFn)dlsym(library, "vkGetInstanceProcAddr");
+            *out_module = module;
+            return (SentinelVkGetInstanceProcAddrFn)dlsym(module, "vkGetInstanceProcAddr");
         }
     }
+    return 0;
+#endif
+}
 
-    bool has_values = false;
-    SentinelVkCreateInstanceFn create_instance = get_instance_proc_addr ? (SentinelVkCreateInstanceFn)get_instance_proc_addr(0, "vkCreateInstance") : 0;
+static void ReleaseVulkanLoader(void* module)
+{
+    if (!module)
+    {
+        return;
+    }
+#if defined(DM_PLATFORM_WINDOWS)
+    FreeLibrary((HMODULE)module);
+#else
+    dlclose(module);
+#endif
+}
+
+static bool QueryVulkanDevice(SentinelVulkanDevice* out)
+{
+    memset(out, 0, sizeof(*out));
+
+    void* module                                           = 0;
+    SentinelVkGetInstanceProcAddrFn get_instance_proc_addr = ResolveVulkanLoader(&module);
+    SentinelVkCreateInstanceFn create_instance             = get_instance_proc_addr ? (SentinelVkCreateInstanceFn)get_instance_proc_addr(0, "vkCreateInstance") : 0;
+
+    bool found = false;
     if (create_instance)
     {
         SentinelVkApplicationInfo app_info;
@@ -676,64 +501,39 @@ static bool CollectLinuxVulkanGpuInfo(lua_State* L, uint32_t* out_vendor_id, uin
         SentinelVkInstance instance = 0;
         if (create_instance(&create_info, 0, &instance) == SENTINEL_VK_SUCCESS && instance)
         {
-            SentinelVkDestroyInstanceFn destroy_instance               = (SentinelVkDestroyInstanceFn)get_instance_proc_addr(instance, "vkDestroyInstance");
-            SentinelVkEnumeratePhysicalDevicesFn enumerate_devices     = (SentinelVkEnumeratePhysicalDevicesFn)get_instance_proc_addr(instance, "vkEnumeratePhysicalDevices");
+            SentinelVkDestroyInstanceFn destroy_instance                  = (SentinelVkDestroyInstanceFn)get_instance_proc_addr(instance, "vkDestroyInstance");
+            SentinelVkEnumeratePhysicalDevicesFn enumerate_devices        = (SentinelVkEnumeratePhysicalDevicesFn)get_instance_proc_addr(instance, "vkEnumeratePhysicalDevices");
             SentinelVkGetPhysicalDevicePropertiesFn get_device_properties = (SentinelVkGetPhysicalDevicePropertiesFn)get_instance_proc_addr(instance, "vkGetPhysicalDeviceProperties");
 
             SentinelVkPhysicalDevice devices[SENTINEL_VK_MAX_PHYSICAL_DEVICES];
             uint32_t device_count = SENTINEL_VK_MAX_PHYSICAL_DEVICES;
-            int32_t result = enumerate_devices ? enumerate_devices(instance, &device_count, devices) : -1;
+            int32_t result        = enumerate_devices ? enumerate_devices(instance, &device_count, devices) : -1;
             if (get_device_properties && (result == SENTINEL_VK_SUCCESS || result == SENTINEL_VK_INCOMPLETE) && device_count > 0)
             {
-                // Defold uses the first suitable device in enumeration order, so
-                // take the first non-CPU device (skips llvmpipe/lavapipe).
+                // Defold uses the first suitable device in enumeration order
+                // (verified on Linux), so take the first non-CPU device; this
+                // skips software rasterizers such as llvmpipe/lavapipe.
                 SentinelVkPhysicalDeviceProperties properties;
-                SentinelVkPhysicalDeviceProperties selected;
-                memset(&selected, 0, sizeof(selected));
-                bool has_selected = false;
                 for (uint32_t i = 0; i < device_count; ++i)
                 {
                     memset(&properties, 0, sizeof(properties));
                     get_device_properties(devices[i], &properties);
-                    if (!has_selected || properties.deviceType != SENTINEL_VK_PHYSICAL_DEVICE_TYPE_CPU)
+                    bool is_cpu = properties.deviceType == SENTINEL_VK_PHYSICAL_DEVICE_TYPE_CPU;
+                    if (!found || !is_cpu)
                     {
-                        selected     = properties;
-                        has_selected = true;
+                        properties.deviceName[sizeof(properties.deviceName) - 1] = '\0';
+                        snprintf(out->name, sizeof(out->name), "%s", properties.deviceName);
+                        out->vendor_id      = properties.vendorID;
+                        out->device_id      = properties.deviceID;
+                        out->api_version    = properties.apiVersion;
+                        out->driver_version = properties.driverVersion;
+                        found               = true;
                     }
-                    if (properties.deviceType != SENTINEL_VK_PHYSICAL_DEVICE_TYPE_CPU)
+                    if (!is_cpu)
                     {
                         break;
                     }
                 }
-
-                selected.deviceName[sizeof(selected.deviceName) - 1] = '\0';
-
-                char buffer[64];
-                PushStringField(L, "name", selected.deviceName);
-                PushStringField(L, "renderer", selected.deviceName);
-                PushStringField(L, "vendor_name", VendorIdToName(selected.vendorID));
-
-                FormatPciId(selected.vendorID, buffer, sizeof(buffer));
-                PushStringField(L, "vendor_id", buffer);
-                FormatPciId(selected.deviceID, buffer, sizeof(buffer));
-                PushStringField(L, "device_id", buffer);
-                PushStringField(L, "id", buffer);
-
-                snprintf(buffer, sizeof(buffer), "%u.%u.%u", (selected.apiVersion >> 22) & 0x7F, (selected.apiVersion >> 12) & 0x3FF, selected.apiVersion & 0xFFF);
-                PushStringField(L, "version", buffer);
-
-                FormatVulkanDriverVersion(selected.vendorID, selected.driverVersion, buffer, sizeof(buffer));
-                PushStringField(L, "driver_version", buffer);
-
-                if (out_vendor_id)
-                {
-                    *out_vendor_id = selected.vendorID;
-                }
-                if (out_device_id)
-                {
-                    *out_device_id = selected.deviceID;
-                }
-                has_values = true;
             }
 
             if (destroy_instance)
@@ -743,14 +543,646 @@ static bool CollectLinuxVulkanGpuInfo(lua_State* L, uint32_t* out_vendor_id, uin
         }
     }
 
-    if (library)
+    ReleaseVulkanLoader(module);
+    return found;
+}
+
+static bool FormatVulkanDriverVersion(uint32_t vendor_id, uint32_t version, char* buffer, size_t buffer_size)
+{
+    if (vendor_id == 0x10DE)
     {
-        dlclose(library);
+        // NVIDIA packs the driver version as 10.8.8.6 bits.
+        snprintf(buffer, buffer_size, "%u.%u.%02u", (version >> 22) & 0x3FF, (version >> 14) & 0xFF, (version >> 6) & 0xFF);
+        return true;
     }
+
+#if defined(DM_PLATFORM_WINDOWS)
+    // On Windows, only NVIDIA's packing matches the version users know. DXGI
+    // reports the real driver version for the other vendors.
+    return false;
+#else
+    snprintf(buffer, buffer_size, "%u.%u.%u", (version >> 22) & 0x7F, (version >> 12) & 0x3FF, version & 0xFFF);
+    return true;
+#endif
+}
+
+static bool CollectVulkanGpuInfo(lua_State* L, uint32_t* out_vendor_id, uint32_t* out_device_id)
+{
+    SentinelVulkanDevice device;
+    if (!QueryVulkanDevice(&device))
+    {
+        return false;
+    }
+
+    char buffer[64];
+    PushStringField(L, "name", device.name);
+    PushStringField(L, "renderer", device.name);
+    PushStringField(L, "vendor_name", VendorIdToName(device.vendor_id));
+    PushPciIdFieldIfMissing(L, "vendor_id", device.vendor_id);
+    PushPciIdFieldIfMissing(L, "device_id", device.device_id);
+    PushPciIdFieldIfMissing(L, "id", device.device_id);
+
+    snprintf(buffer, sizeof(buffer), "%u.%u.%u", (device.api_version >> 22) & 0x7F, (device.api_version >> 12) & 0x3FF, device.api_version & 0xFFF);
+    PushStringField(L, "version", buffer);
+
+    if (FormatVulkanDriverVersion(device.vendor_id, device.driver_version, buffer, sizeof(buffer)))
+    {
+        PushStringField(L, "driver_version", buffer);
+    }
+
+    *out_vendor_id = device.vendor_id;
+    *out_device_id = device.device_id;
+    return true;
+}
+
+#endif // SENTINEL_HAS_VULKAN_QUERY
+
+// ---------------------------------------------------------------------------
+// Apple (macOS, iOS): sysctl + mach
+// ---------------------------------------------------------------------------
+
+#if defined(SENTINEL_HAS_APPLE)
+static bool ReadSysctlString(const char* name, char* buffer, size_t buffer_size)
+{
+    if (!buffer || buffer_size == 0)
+    {
+        return false;
+    }
+
+    size_t size = buffer_size;
+    if (sysctlbyname(name, buffer, &size, 0, 0) != 0 || size == 0)
+    {
+        buffer[0] = '\0';
+        return false;
+    }
+
+    buffer[buffer_size - 1] = '\0';
+    return buffer[0] != '\0';
+}
+
+static bool ReadSysctlInt(const char* name, int* value)
+{
+    size_t size = sizeof(*value);
+    return value && sysctlbyname(name, value, &size, 0, 0) == 0;
+}
+
+static bool ReadSysctlUInt64(const char* name, uint64_t* value)
+{
+    size_t size = sizeof(*value);
+    return value && sysctlbyname(name, value, &size, 0, 0) == 0;
+}
+
+static uint64_t GetMachFreeMemoryBytes()
+{
+    mach_port_t host    = mach_host_self();
+    vm_size_t page_size = 0;
+    if (host_page_size(host, &page_size) != KERN_SUCCESS || page_size == 0)
+    {
+        mach_port_deallocate(mach_task_self(), host);
+        return 0;
+    }
+
+    vm_statistics64_data_t vm_stat;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm_stat, &count) != KERN_SUCCESS)
+    {
+        mach_port_deallocate(mach_task_self(), host);
+        return 0;
+    }
+
+    uint64_t pages = (uint64_t)vm_stat.free_count + (uint64_t)vm_stat.inactive_count + (uint64_t)vm_stat.speculative_count;
+    uint64_t bytes = pages * (uint64_t)page_size;
+    mach_port_deallocate(mach_task_self(), host);
+    return bytes;
+}
+
+static bool CollectAppleDeviceInfo(lua_State* L)
+{
+    bool has_values = false;
+
+#if defined(DM_PLATFORM_IOS)
+    // On iOS hw.machine is the model identifier (e.g. "iPhone15,2"), not the
+    // architecture, so the architecture comes from the compiler.
+#if defined(__arm64__) || defined(__aarch64__)
+    PushStringField(L, "arch", "arm64");
+#elif defined(__x86_64__)
+    PushStringField(L, "arch", "x86_64");
+#elif defined(__arm__)
+    PushStringField(L, "arch", "armv7");
+#endif
+    has_values = true;
+#else
+    char arch[128];
+    if (ReadSysctlString("hw.machine", arch, sizeof(arch)))
+    {
+        PushStringField(L, "arch", arch);
+        has_values = true;
+    }
+#endif
+
+    char cpu_description[256];
+    if (ReadSysctlString("machdep.cpu.brand_string", cpu_description, sizeof(cpu_description)) ||
+#if defined(DM_PLATFORM_IOS)
+        ReadSysctlString("hw.machine", cpu_description, sizeof(cpu_description)) ||
+#endif
+        ReadSysctlString("hw.model", cpu_description, sizeof(cpu_description)))
+    {
+        PushStringField(L, "cpu_description", cpu_description);
+        has_values = true;
+    }
+
+    int logical_cpu = 0;
+    if (ReadSysctlInt("hw.logicalcpu", &logical_cpu))
+    {
+        PushIntegerField(L, "processor_count", logical_cpu);
+        has_values = true;
+    }
+
+    uint64_t memory_size = 0;
+    if (ReadSysctlUInt64("hw.memsize", &memory_size))
+    {
+        PushNumberField(L, "memory_size", (double)memory_size);
+        has_values = true;
+    }
+
+    uint64_t cpu_frequency = 0;
+    if (ReadSysctlUInt64("hw.cpufrequency", &cpu_frequency) && cpu_frequency > 0)
+    {
+        PushNumberField(L, "processor_frequency", (double)(cpu_frequency / 1000000ULL));
+        has_values = true;
+    }
+
+    return has_values;
+}
+#endif // SENTINEL_HAS_APPLE
+
+// ---------------------------------------------------------------------------
+// Windows: DXGI + system info
+// ---------------------------------------------------------------------------
+
+#if defined(DM_PLATFORM_WINDOWS)
+static bool WideToUtf8(const wchar_t* source, char* buffer, int buffer_size)
+{
+    if (!source || !buffer || buffer_size <= 0)
+    {
+        return false;
+    }
+
+    int length = WideCharToMultiByte(CP_UTF8, 0, source, -1, buffer, buffer_size, 0, 0);
+    if (length <= 0)
+    {
+        buffer[0] = '\0';
+        return false;
+    }
+
+    buffer[buffer_size - 1] = '\0';
+    return true;
+}
+
+static int ScoreDxgiAdapter(const DXGI_ADAPTER_DESC1& desc, uint32_t want_vendor_id, uint32_t want_device_id)
+{
+    int score = 0;
+    if (want_device_id != 0 && desc.DeviceId == want_device_id)
+    {
+        score += 2;
+    }
+    if (want_vendor_id != 0 && desc.VendorId == want_vendor_id)
+    {
+        score += 1;
+    }
+    return score;
+}
+
+// Fills fields the graphics API did not provide from the DXGI adapter that
+// matches the active one (by IDs, then vendor), else the first hardware
+// adapter (the system default, which D3D12 uses).
+static bool CollectWindowsDxgiGpuInfo(lua_State* L, uint32_t want_vendor_id, uint32_t want_device_id)
+{
+    IDXGIFactory1* factory = 0;
+    HRESULT hr             = CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory);
+    if (FAILED(hr) || !factory)
+    {
+        return false;
+    }
+
+    IDXGIAdapter1* best_adapter = 0;
+    DXGI_ADAPTER_DESC1 best_desc;
+    memset(&best_desc, 0, sizeof(best_desc));
+    int best_score = -1;
+
+    for (UINT i = 0; i < 64; ++i)
+    {
+        IDXGIAdapter1* adapter = 0;
+        hr                     = factory->EnumAdapters1(i, &adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND)
+        {
+            break;
+        }
+        if (FAILED(hr) || !adapter)
+        {
+            continue;
+        }
+
+        DXGI_ADAPTER_DESC1 desc;
+        memset(&desc, 0, sizeof(desc));
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0)
+        {
+            int score = ScoreDxgiAdapter(desc, want_vendor_id, want_device_id);
+            if (score > best_score)
+            {
+                if (best_adapter)
+                {
+                    best_adapter->Release();
+                }
+                best_adapter = adapter;
+                best_desc    = desc;
+                best_score   = score;
+                continue;
+            }
+        }
+
+        adapter->Release();
+    }
+
+    factory->Release();
+
+    if (!best_adapter)
+    {
+        return false;
+    }
+
+    char name[512];
+    if (WideToUtf8(best_desc.Description, name, sizeof(name)))
+    {
+        PushStringFieldIfMissing(L, "name", name);
+        PushStringFieldIfMissing(L, "renderer", name);
+    }
+
+    const char* vendor_name = VendorIdToName(best_desc.VendorId);
+    PushStringFieldIfMissing(L, "vendor_name", vendor_name ? vendor_name : "Unknown");
+    PushPciIdFieldIfMissing(L, "vendor_id", best_desc.VendorId);
+    PushPciIdFieldIfMissing(L, "device_id", best_desc.DeviceId);
+    PushPciIdFieldIfMissing(L, "id", best_desc.DeviceId);
+
+    if (!HasField(L, "memory_size"))
+    {
+        PushIntegerField(L, "memory_size", (lua_Integer)(best_desc.DedicatedVideoMemory / (1024ULL * 1024ULL)));
+    }
+
+    // User-mode driver version, e.g. "31.0.101.5186".
+    LARGE_INTEGER umd_version;
+    if (SUCCEEDED(best_adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd_version)))
+    {
+        char driver_version[64];
+        snprintf(driver_version, sizeof(driver_version), "%u.%u.%u.%u",
+                 (unsigned)HIWORD(umd_version.HighPart), (unsigned)LOWORD(umd_version.HighPart),
+                 (unsigned)HIWORD(umd_version.LowPart), (unsigned)LOWORD(umd_version.LowPart));
+        PushStringFieldIfMissing(L, "driver_version", driver_version);
+    }
+
+    best_adapter->Release();
+    return true;
+}
+
+static const char* WindowsProcessorArchitectureToString(WORD architecture)
+{
+    switch (architecture)
+    {
+        case PROCESSOR_ARCHITECTURE_AMD64:
+            return "x86_64";
+        case PROCESSOR_ARCHITECTURE_ARM:
+            return "arm";
+        case PROCESSOR_ARCHITECTURE_ARM64:
+            return "arm64";
+        case PROCESSOR_ARCHITECTURE_INTEL:
+            return "x86";
+        case PROCESSOR_ARCHITECTURE_IA64:
+            return "ia64";
+        default:
+            return 0;
+    }
+}
+
+static bool ReadWindowsRegistryString(HKEY key, const char* name, char* buffer, DWORD buffer_size)
+{
+    DWORD type  = 0;
+    DWORD size  = buffer_size;
+    LONG result = RegQueryValueExA(key, name, 0, &type, (LPBYTE)buffer, &size);
+    if (result != ERROR_SUCCESS || type != REG_SZ || size == 0)
+    {
+        if (buffer_size > 0)
+        {
+            buffer[0] = '\0';
+        }
+        return false;
+    }
+
+    buffer[buffer_size - 1] = '\0';
+    return buffer[0] != '\0';
+}
+
+static bool ReadWindowsRegistryDword(HKEY key, const char* name, DWORD* value)
+{
+    DWORD type = 0;
+    DWORD size = sizeof(*value);
+    return value && RegQueryValueExA(key, name, 0, &type, (LPBYTE)value, &size) == ERROR_SUCCESS && type == REG_DWORD;
+}
+
+static uint64_t GetWindowsFreeMemoryBytes()
+{
+    MEMORYSTATUSEX memory_status;
+    memset(&memory_status, 0, sizeof(memory_status));
+    memory_status.dwLength = sizeof(memory_status);
+    return GlobalMemoryStatusEx(&memory_status) ? (uint64_t)memory_status.ullAvailPhys : 0;
+}
+
+static bool CollectWindowsDeviceInfo(lua_State* L)
+{
+    bool has_values = false;
+
+    MEMORYSTATUSEX memory_status;
+    memset(&memory_status, 0, sizeof(memory_status));
+    memory_status.dwLength = sizeof(memory_status);
+    if (GlobalMemoryStatusEx(&memory_status))
+    {
+        PushNumberField(L, "memory_size", (double)memory_status.ullTotalPhys);
+        has_values = true;
+    }
+
+    SYSTEM_INFO system_info;
+    memset(&system_info, 0, sizeof(system_info));
+    GetNativeSystemInfo(&system_info);
+    const char* arch = WindowsProcessorArchitectureToString(system_info.wProcessorArchitecture);
+    PushStringField(L, "arch", arch);
+    PushIntegerField(L, "processor_count", (lua_Integer)system_info.dwNumberOfProcessors);
+    has_values = has_values || system_info.dwNumberOfProcessors > 0 || arch != 0;
+
+    HKEY cpu_key = 0;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0, KEY_QUERY_VALUE, &cpu_key) == ERROR_SUCCESS)
+    {
+        char cpu_description[256];
+        if (ReadWindowsRegistryString(cpu_key, "ProcessorNameString", cpu_description, sizeof(cpu_description)))
+        {
+            PushStringField(L, "cpu_description", cpu_description);
+            has_values = true;
+        }
+
+        DWORD mhz = 0;
+        if (ReadWindowsRegistryDword(cpu_key, "~MHz", &mhz))
+        {
+            PushIntegerField(L, "processor_frequency", (lua_Integer)mhz);
+            has_values = true;
+        }
+
+        RegCloseKey(cpu_key);
+    }
+
+    return has_values;
+}
+#endif // DM_PLATFORM_WINDOWS
+
+// ---------------------------------------------------------------------------
+// Linux / Android: procfs + sysfs
+// ---------------------------------------------------------------------------
+
+#if defined(SENTINEL_HAS_PROCFS)
+static bool ReadFirstLine(const char* path, char* buffer, int buffer_size)
+{
+    FILE* file = fopen(path, "r");
+    if (!file)
+    {
+        return false;
+    }
+
+    bool ok = fgets(buffer, buffer_size, file) != 0;
+    fclose(file);
+    if (!ok)
+    {
+        return false;
+    }
+
+    size_t length = strlen(buffer);
+    while (length > 0 && (buffer[length - 1] == '\n' || buffer[length - 1] == '\r'))
+    {
+        buffer[--length] = '\0';
+    }
+    return length > 0;
+}
+
+static char* TrimLeft(char* value)
+{
+    while (value && (*value == ' ' || *value == '\t'))
+    {
+        ++value;
+    }
+    return value;
+}
+
+static void TrimRight(char* value)
+{
+    if (!value)
+    {
+        return;
+    }
+
+    size_t length = strlen(value);
+    while (length > 0 && (value[length - 1] == '\n' || value[length - 1] == '\r' || value[length - 1] == ' ' || value[length - 1] == '\t'))
+    {
+        value[--length] = '\0';
+    }
+}
+
+// Highest cpuinfo_max_freq across CPUs, in MHz. Used when /proc/cpuinfo has
+// no "cpu MHz" line (ARM). Taking the max picks the big cores on big.LITTLE.
+static double ReadMaxCpuFrequencyMHz(long processor_count)
+{
+    double max_khz = 0;
+    for (long i = 0; i < processor_count && i < 256; ++i)
+    {
+        char path[128];
+        char buffer[32];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", i);
+        if (ReadFirstLine(path, buffer, sizeof(buffer)))
+        {
+            double khz = strtod(buffer, 0);
+            if (khz > max_khz)
+            {
+                max_khz = khz;
+            }
+        }
+    }
+    return max_khz / 1000.0;
+}
+
+static bool ParseProcCpuInfo(lua_State* L)
+{
+    FILE* file = fopen("/proc/cpuinfo", "r");
+    if (!file)
+    {
+        return false;
+    }
+
+    bool has_values      = false;
+    bool has_description = false;
+    bool has_frequency   = false;
+    char line[512];
+    while (fgets(line, sizeof(line), file) != 0)
+    {
+        char* separator = strchr(line, ':');
+        if (!separator)
+        {
+            continue;
+        }
+
+        *separator = '\0';
+        char* key  = TrimLeft(line);
+        TrimRight(key);
+        char* value = TrimLeft(separator + 1);
+        TrimRight(value);
+
+        if (!has_description && (strcmp(key, "model name") == 0 || strcmp(key, "Hardware") == 0))
+        {
+            PushStringField(L, "cpu_description", value);
+            has_description = value && value[0] != '\0';
+            has_values      = has_values || has_description;
+        }
+        else if (!has_frequency && strcmp(key, "cpu MHz") == 0)
+        {
+            double frequency = strtod(value, 0);
+            PushNumberField(L, "processor_frequency", frequency);
+            has_frequency = frequency > 0;
+            has_values    = has_values || has_frequency;
+        }
+
+        if (has_description && has_frequency)
+        {
+            break;
+        }
+    }
+
+    fclose(file);
     return has_values;
 }
 
-// --- DRM sysfs / pci.ids ----------------------------------------------------
+#if defined(DM_PLATFORM_ANDROID)
+static bool ReadAndroidProperty(const char* name, char* buffer)
+{
+    // buffer must be at least PROP_VALUE_MAX bytes.
+    return __system_property_get(name, buffer) > 0;
+}
+
+// Modern arm64 kernels drop "Hardware" from /proc/cpuinfo, so describe the
+// SoC from system properties instead, e.g. "QTI SM8550" or "kalama".
+static bool PushAndroidCpuDescription(lua_State* L)
+{
+    char manufacturer[PROP_VALUE_MAX];
+    char model[PROP_VALUE_MAX];
+    char description[PROP_VALUE_MAX * 2 + 2];
+
+    if (ReadAndroidProperty("ro.soc.model", model)) // Android 12+
+    {
+        if (ReadAndroidProperty("ro.soc.manufacturer", manufacturer))
+        {
+            snprintf(description, sizeof(description), "%s %s", manufacturer, model);
+        }
+        else
+        {
+            snprintf(description, sizeof(description), "%s", model);
+        }
+        PushStringField(L, "cpu_description", description);
+        return true;
+    }
+
+    if (ReadAndroidProperty("ro.board.platform", model) || ReadAndroidProperty("ro.hardware", model))
+    {
+        PushStringField(L, "cpu_description", model);
+        return true;
+    }
+    return false;
+}
+#endif
+
+// MemAvailable (kernel's estimate of memory available without swapping)
+// matches Windows ullAvailPhys and macOS free+inactive. MemFree, which
+// _SC_AVPHYS_PAGES reports, excludes reclaimable page cache and greatly
+// underreports. Falls back to it on kernels without MemAvailable (< 3.14).
+static uint64_t GetProcFreeMemoryBytes()
+{
+    FILE* file = fopen("/proc/meminfo", "r");
+    if (file)
+    {
+        char line[256];
+        while (fgets(line, sizeof(line), file) != 0)
+        {
+            if (strncmp(line, "MemAvailable:", 13) == 0)
+            {
+                fclose(file);
+                return (uint64_t)strtoull(line + 13, 0, 10) * 1024ULL;
+            }
+        }
+        fclose(file);
+    }
+
+    long page_size       = sysconf(_SC_PAGESIZE);
+    long available_pages = sysconf(_SC_AVPHYS_PAGES);
+    if (page_size > 0 && available_pages > 0)
+    {
+        return (uint64_t)page_size * (uint64_t)available_pages;
+    }
+    return 0;
+}
+
+static bool CollectProcDeviceInfo(lua_State* L)
+{
+    bool has_values = false;
+
+    struct utsname uts;
+    if (uname(&uts) == 0)
+    {
+        PushStringField(L, "arch", uts.machine);
+        has_values = true;
+    }
+
+    long page_size      = sysconf(_SC_PAGESIZE);
+    long physical_pages = sysconf(_SC_PHYS_PAGES);
+    if (page_size > 0 && physical_pages > 0)
+    {
+        PushNumberField(L, "memory_size", (double)((uint64_t)page_size * (uint64_t)physical_pages));
+        has_values = true;
+    }
+
+    long processor_count = sysconf(_SC_NPROCESSORS_CONF);
+    if (processor_count > 0)
+    {
+        PushIntegerField(L, "processor_count", (lua_Integer)processor_count);
+        has_values = true;
+    }
+
+    has_values = ParseProcCpuInfo(L) || has_values;
+
+#if defined(DM_PLATFORM_ANDROID)
+    if (!HasField(L, "cpu_description"))
+    {
+        has_values = PushAndroidCpuDescription(L) || has_values;
+    }
+#endif
+
+    if (!HasField(L, "processor_frequency") && processor_count > 0)
+    {
+        double frequency = ReadMaxCpuFrequencyMHz(processor_count);
+        if (frequency > 0)
+        {
+            PushNumberField(L, "processor_frequency", frequency);
+            has_values = true;
+        }
+    }
+
+    return has_values;
+}
+#endif // SENTINEL_HAS_PROCFS
+
+#if defined(DM_PLATFORM_LINUX)
+// DRM sysfs and pci.ids. Not used on Android: SELinux blocks /sys/class/drm.
 
 static bool IsDrmCardDevice(const char* name)
 {
@@ -834,8 +1266,8 @@ static bool LookupPciIdsDeviceName(uint32_t vendor_id, uint32_t device_id, char*
             char* end = 0;
             if (line[0] != '\t')
             {
-                // Vendor line: "10de  NVIDIA Corporation". The file is sorted,
-                // so any other top-level line after our vendor ends the block.
+                // Vendor line: "10de  NVIDIA Corporation". Any other top-level
+                // line after our vendor ends its block.
                 if (in_vendor)
                 {
                     break;
@@ -885,9 +1317,9 @@ static bool CollectLinuxDrmGpuInfo(lua_State* L, uint32_t want_vendor_id, uint32
         return false;
     }
 
-    char best_card[64] = "";
-    int best_score     = -1;
-    long best_index    = 0;
+    char best_card[64]      = "";
+    int best_score          = -1;
+    long best_index         = 0;
     uint32_t best_vendor_id = 0;
     uint32_t best_device_id = 0;
     bool best_has_vendor    = false;
@@ -993,7 +1425,7 @@ static bool CollectLinuxDrmGpuInfo(lua_State* L, uint32_t want_vendor_id, uint32
         }
         else
         {
-            snprintf(name, sizeof(name), "%s %s", vendor_name ? vendor_name : (vendor_id_text[0] ? vendor_id_text : "GPU"), device_id_text[0] ? device_id_text : "");
+            snprintf(name, sizeof(name), "%s %s", vendor_name ? vendor_name : (vendor_id_text[0] ? vendor_id_text : "GPU"), device_id_text);
             TrimRight(name);
         }
         PushStringField(L, "name", name);
@@ -1001,156 +1433,169 @@ static bool CollectLinuxDrmGpuInfo(lua_State* L, uint32_t want_vendor_id, uint32
 
     return true;
 }
+#endif // DM_PLATFORM_LINUX
 
-static bool ParseProcCpuInfo(lua_State* L)
+// ---------------------------------------------------------------------------
+// HTML5
+// ---------------------------------------------------------------------------
+
+#if defined(DM_PLATFORM_HTML5)
+static char* NextLine(char** cursor)
 {
-    FILE* file = fopen("/proc/cpuinfo", "r");
-    if (!file)
+    char* line = *cursor;
+    if (!line)
+    {
+        return 0;
+    }
+
+    char* newline = strchr(line, '\n');
+    if (newline)
+    {
+        *newline = '\0';
+        *cursor  = newline + 1;
+    }
+    else
+    {
+        *cursor = 0;
+    }
+    return line;
+}
+
+static bool CollectWebGpuInfo(lua_State* L)
+{
+    // "vendor\nrenderer\nversion\nshading language version", from a WebGL
+    // context (unmasked renderer where the browser allows it).
+    char buffer[1024];
+    buffer[0] = '\0';
+    if (!SentinelWebGetGpuInfo(buffer, (int)sizeof(buffer)))
     {
         return false;
     }
 
-    bool has_values = false;
-    bool has_description = false;
-    bool has_frequency = false;
-    char line[512];
-    while (fgets(line, sizeof(line), file) != 0)
-    {
-        char* separator = strchr(line, ':');
-        if (!separator)
-        {
-            continue;
-        }
+    char* cursor          = buffer;
+    const char* vendor    = NextLine(&cursor);
+    const char* renderer  = NextLine(&cursor);
+    const char* version   = NextLine(&cursor);
+    const char* glsl      = NextLine(&cursor);
+    uint32_t vendor_id    = 0;
+    bool has_values       = PushGLStrings(L, vendor, renderer, version, glsl, &vendor_id);
 
-        *separator = '\0';
-        char* key = TrimLeft(line);
-        TrimRight(key);
-        char* value = TrimLeft(separator + 1);
-        TrimRight(value);
-
-        if (!has_description && (strcmp(key, "model name") == 0 || strcmp(key, "Hardware") == 0))
-        {
-            PushStringField(L, "cpu_description", value);
-            has_description = value && value[0] != '\0';
-            has_values = has_values || has_description;
-        }
-        else if (!has_frequency && strcmp(key, "cpu MHz") == 0)
-        {
-            double frequency = strtod(value, 0);
-            PushNumberField(L, "processor_frequency", frequency);
-            has_frequency = frequency > 0;
-            has_values = has_values || has_frequency;
-        }
-
-        if (has_description && has_frequency)
-        {
-            break;
-        }
-    }
-
-    fclose(file);
+    // Browsers report themselves as the GL vendor ("Mozilla", "WebKit",
+    // "Google Inc. (NVIDIA)"), so prefer the vendor named in the renderer.
+    PushStringField(L, "vendor_name", VendorIdToName(vendor_id));
     return has_values;
 }
 
-static bool CollectLinuxDeviceInfo(lua_State* L)
+static bool CollectWebDeviceInfo(lua_State* L)
 {
-    bool has_values = false;
+    PushStringField(L, "arch", "wasm");
 
-    struct utsname uts;
-    if (uname(&uts) == 0)
-    {
-        PushStringField(L, "arch", uts.machine);
-        has_values = true;
-    }
+    int processor_count = SentinelWebGetProcessorCount();
+    PushIntegerField(L, "processor_count", processor_count);
 
-    long page_size = sysconf(_SC_PAGESIZE);
-    long physical_pages = sysconf(_SC_PHYS_PAGES);
-    long available_pages = sysconf(_SC_AVPHYS_PAGES);
-    if (page_size > 0 && physical_pages > 0)
-    {
-        PushNumberField(L, "memory_size", (double)((uint64_t)page_size * (uint64_t)physical_pages));
-        has_values = true;
-    }
-    if (page_size > 0 && available_pages > 0)
-    {
-        PushNumberField(L, "free_memory", (double)((uint64_t)page_size * (uint64_t)available_pages));
-        has_values = true;
-    }
-
-    long processor_count = sysconf(_SC_NPROCESSORS_ONLN);
-    if (processor_count > 0)
-    {
-        PushIntegerField(L, "processor_count", (lua_Integer)processor_count);
-        has_values = true;
-    }
-
-    has_values = ParseProcCpuInfo(L) || has_values;
-    return has_values;
+    // navigator.deviceMemory: Chromium only, in GiB, rounded and capped.
+    double memory_gb = SentinelWebGetDeviceMemoryGB();
+    PushNumberField(L, "memory_size", memory_gb * 1024.0 * 1024.0 * 1024.0);
+    return true;
 }
-#endif
+#endif // DM_PLATFORM_HTML5
 
-static int GetGpuInfo(lua_State* L)
+// ---------------------------------------------------------------------------
+// Collectors
+// ---------------------------------------------------------------------------
+
+// Pushes a table of GPU info, or nil.
+static void CollectGpuInfo(lua_State* L)
 {
-    DM_LUA_STACK_CHECK(L, 1);
-
     lua_newtable(L);
 
-    bool has_values                  = false;
-    bool has_backend_values          = false;
     dmGraphics::AdapterFamily family = dmGraphics::GetInstalledAdapterFamily();
-    const char* api_type             = AdapterFamilyToApiType(family);
+    bool has_values                  = false;
+    uint32_t api_vendor_id           = 0;
+    uint32_t api_device_id           = 0;
+    (void)api_vendor_id;
+    (void)api_device_id;
+
+    const char* api_type = AdapterFamilyToApiType(family);
     if (api_type)
     {
         PushStringField(L, "api_type", api_type);
         has_values = true;
     }
 
+    // 1. The active graphics API.
 #if defined(DM_PLATFORM_WINDOWS) || defined(DM_PLATFORM_OSX)
-    if (family == dmGraphics::ADAPTER_FAMILY_OPENGL || family == dmGraphics::ADAPTER_FAMILY_OPENGLES)
+    if (IsGLFamily(family))
     {
-        has_backend_values = CollectOpenGLGpuInfo(L, family) || has_backend_values;
-        has_values         = has_backend_values || has_values;
+        has_values = CollectLinkedGLGpuInfo(L, &api_vendor_id) || has_values;
+    }
+#elif defined(SENTINEL_HAS_DLSYM_GL)
+    if (IsGLFamily(family))
+    {
+        has_values = CollectDlsymGLGpuInfo(L, &api_vendor_id) || has_values;
     }
 #endif
 
+#if defined(SENTINEL_HAS_VULKAN_QUERY)
+    if (family == dmGraphics::ADAPTER_FAMILY_VULKAN)
+    {
+        has_values = CollectVulkanGpuInfo(L, &api_vendor_id, &api_device_id) || has_values;
+    }
+#endif
+
+#if defined(SENTINEL_HAS_APPLE)
+    // Metal backend, or Vulkan through MoltenVK (which runs on Metal).
+    if (family == dmGraphics::ADAPTER_FAMILY_METAL || family == dmGraphics::ADAPTER_FAMILY_VULKAN)
+    {
+        has_values = SentinelPushMetalGpuInfo(L, family == dmGraphics::ADAPTER_FAMILY_METAL) || has_values;
+    }
+#endif
+
+#if defined(DM_PLATFORM_HTML5)
+    // WebGL or WebGPU: both report the adapter through a WebGL context.
+    has_values = CollectWebGpuInfo(L) || has_values;
+#endif
+
+    // 2. Fill whatever the API did not provide from the OS.
 #if defined(DM_PLATFORM_WINDOWS)
-    if (family == dmGraphics::ADAPTER_FAMILY_DIRECTX || !has_backend_values)
-    {
-        has_backend_values = CollectWindowsDxgiGpuInfo(L, family == dmGraphics::ADAPTER_FAMILY_DIRECTX) || has_backend_values;
-        has_values         = has_backend_values || has_values;
-    }
+    has_values = CollectWindowsDxgiGpuInfo(L, api_vendor_id, api_device_id) || has_values;
+#elif defined(DM_PLATFORM_LINUX)
+    has_values = CollectLinuxDrmGpuInfo(L, api_vendor_id, api_device_id) || has_values;
 #endif
 
-#if defined(DM_PLATFORM_LINUX)
+    if (!has_values)
     {
-        uint32_t api_vendor_id = 0;
-        uint32_t api_device_id = 0;
-        if (family == dmGraphics::ADAPTER_FAMILY_OPENGL || family == dmGraphics::ADAPTER_FAMILY_OPENGLES)
-        {
-            has_backend_values = CollectLinuxOpenGLGpuInfo(L, &api_vendor_id) || has_backend_values;
-        }
-        else if (family == dmGraphics::ADAPTER_FAMILY_VULKAN)
-        {
-            has_backend_values = CollectLinuxVulkanGpuInfo(L, &api_vendor_id, &api_device_id) || has_backend_values;
-        }
+        lua_pop(L, 1);
+        lua_pushnil(L);
+        return;
+    }
 
-        // Always runs: fills only the fields the graphics API did not provide.
-        has_backend_values = CollectLinuxDrmGpuInfo(L, api_vendor_id, api_device_id) || has_backend_values;
-        has_values         = has_backend_values || has_values;
-    }
-#endif
+    // Sentry requires contexts.gpu.name, and callers concatenate it.
+    PushStringFieldIfMissing(L, "name", "Unknown");
 
-#if defined(DM_PLATFORM_OSX)
-    if (family == dmGraphics::ADAPTER_FAMILY_METAL)
-    {
-        has_backend_values = SentinelPushMacOSMetalGpuInfo(L, true) || has_backend_values;
-        has_values         = has_backend_values || has_values;
-    }
-    else if (family == dmGraphics::ADAPTER_FAMILY_VULKAN && !has_backend_values)
-    {
-        has_backend_values = SentinelPushMacOSMetalGpuInfo(L, false) || has_backend_values;
-        has_values         = has_backend_values || has_values;
-    }
+    char name[512] = "";
+    lua_getfield(L, -1, "name");
+    const char* value = lua_tostring(L, -1);
+    snprintf(name, sizeof(name), "%s", value ? value : "");
+    lua_pop(L, 1);
+    PushStringFieldIfMissing(L, "renderer", name);
+}
+
+// Pushes a table of the device fields that do not change at runtime, or nil.
+static void CollectStaticDeviceInfo(lua_State* L)
+{
+    lua_newtable(L);
+
+    bool has_values = false;
+
+#if defined(SENTINEL_HAS_APPLE)
+    has_values = CollectAppleDeviceInfo(L) || has_values;
+#elif defined(DM_PLATFORM_WINDOWS)
+    has_values = CollectWindowsDeviceInfo(L) || has_values;
+#elif defined(SENTINEL_HAS_PROCFS)
+    has_values = CollectProcDeviceInfo(L) || has_values;
+#elif defined(DM_PLATFORM_HTML5)
+    has_values = CollectWebDeviceInfo(L) || has_values;
 #endif
 
     if (!has_values)
@@ -1158,37 +1603,97 @@ static int GetGpuInfo(lua_State* L)
         lua_pop(L, 1);
         lua_pushnil(L);
     }
-    else
+}
+
+static uint64_t GetFreeMemoryBytes()
+{
+#if defined(SENTINEL_HAS_APPLE)
+    return GetMachFreeMemoryBytes();
+#elif defined(DM_PLATFORM_WINDOWS)
+    return GetWindowsFreeMemoryBytes();
+#elif defined(SENTINEL_HAS_PROCFS)
+    return GetProcFreeMemoryBytes();
+#else
+    return 0;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Cache + Lua API
+//
+// GPU info and static device info are collected once and cached in the Lua
+// registry. Collection is expensive (the Vulkan path creates a VkInstance,
+// the Linux fallback scans pci.ids, /proc/cpuinfo is parsed), and callers
+// such as debug overlays may call these every frame.
+// ---------------------------------------------------------------------------
+
+static int g_GpuInfoRef    = LUA_NOREF;
+static int g_DeviceInfoRef = LUA_NOREF;
+
+// Pushes a shallow copy of the table at `index`, so callers cannot modify the cache.
+static void PushShallowCopy(lua_State* L, int index)
+{
+    if (index < 0)
     {
-        // Sentry requires contexts.gpu.name, and callers concatenate it.
-        PushStringFieldIfMissing(L, "name", "Unknown");
+        index = lua_gettop(L) + index + 1;
     }
 
+    lua_newtable(L);
+    lua_pushnil(L);
+    while (lua_next(L, index) != 0)
+    {
+        lua_pushvalue(L, -2);
+        lua_insert(L, -2);
+        lua_settable(L, -4);
+    }
+}
+
+// Pushes a copy of the cached value for `ref`, collecting it first if needed.
+// Returns false (and pushes nil) when the collector produced nil.
+static bool PushCachedTable(lua_State* L, int* ref, void (*collect)(lua_State*))
+{
+    if (*ref == LUA_NOREF)
+    {
+        collect(L);
+        *ref = luaL_ref(L, LUA_REGISTRYINDEX); // nil yields LUA_REFNIL
+    }
+
+    if (*ref == LUA_REFNIL)
+    {
+        lua_pushnil(L);
+        return false;
+    }
+
+    lua_rawgeti(L, LUA_REGISTRYINDEX, *ref);
+    PushShallowCopy(L, -1);
+    lua_remove(L, -2);
+    return true;
+}
+
+static void ReleaseCachedTable(lua_State* L, int* ref)
+{
+    if (*ref != LUA_NOREF && *ref != LUA_REFNIL)
+    {
+        luaL_unref(L, LUA_REGISTRYINDEX, *ref);
+    }
+    *ref = LUA_NOREF;
+}
+
+static int GetGpuInfo(lua_State* L)
+{
+    DM_LUA_STACK_CHECK(L, 1);
+    PushCachedTable(L, &g_GpuInfoRef, CollectGpuInfo);
     return 1;
 }
 
 static int GetDeviceInfo(lua_State* L)
 {
     DM_LUA_STACK_CHECK(L, 1);
-
-    lua_newtable(L);
-
-    bool has_values = false;
-
-#if defined(DM_PLATFORM_OSX)
-    has_values = CollectMacOSDeviceInfo(L) || has_values;
-#elif defined(DM_PLATFORM_WINDOWS)
-    has_values = CollectWindowsDeviceInfo(L) || has_values;
-#elif defined(DM_PLATFORM_LINUX)
-    has_values = CollectLinuxDeviceInfo(L) || has_values;
-#endif
-
-    if (!has_values)
+    if (PushCachedTable(L, &g_DeviceInfoRef, CollectStaticDeviceInfo))
     {
-        lua_pop(L, 1);
-        lua_pushnil(L);
+        // free_memory changes at runtime: always read it fresh.
+        PushNumberField(L, "free_memory", (double)GetFreeMemoryBytes());
     }
-
     return 1;
 }
 
@@ -1224,6 +1729,9 @@ static dmExtension::Result AppFinalizeSentinel(dmExtension::AppParams* params)
 
 static dmExtension::Result FinalizeSentinel(dmExtension::Params* params)
 {
+    // Registry refs belong to this Lua state; a reboot creates a new one.
+    ReleaseCachedTable(params->m_L, &g_GpuInfoRef);
+    ReleaseCachedTable(params->m_L, &g_DeviceInfoRef);
     return dmExtension::RESULT_OK;
 }
 
