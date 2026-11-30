@@ -51,6 +51,53 @@ static const char* InferVendorName(NSString* name)
     return 0;
 }
 
+// Builds a feature-level string such as "Metal 3 (Apple8)". Family values are
+// raw MTLGPUFamily integers so newer families (Metal4, Apple10) work without
+// requiring the newest SDK; supportsFamily returns NO for values the running
+// OS does not know.
+static void FormatMetalVersion(id<MTLDevice> device, char* buffer, size_t buffer_size)
+{
+    snprintf(buffer, buffer_size, "Metal");
+
+    if (@available(macOS 10.15, iOS 13.0, *))
+    {
+        // MTLGPUFamilyMetal3 = 5001, MTLGPUFamilyMetal4 = 5002.
+        int metal_version = 0;
+        for (int v = 4; v >= 3; --v)
+        {
+            if ([device supportsFamily:(MTLGPUFamily) (5001 + (v - 3))])
+            {
+                metal_version = v;
+                break;
+            }
+        }
+
+        // MTLGPUFamilyApple1 = 1001 ... MTLGPUFamilyApple10 = 1010.
+        int apple_family = 0;
+        for (int f = 10; f >= 1; --f)
+        {
+            if ([device supportsFamily:(MTLGPUFamily) (1000 + f)])
+            {
+                apple_family = f;
+                break;
+            }
+        }
+
+        if (metal_version > 0 && apple_family > 0)
+        {
+            snprintf(buffer, buffer_size, "Metal %d (Apple%d)", metal_version, apple_family);
+        }
+        else if (metal_version > 0)
+        {
+            snprintf(buffer, buffer_size, "Metal %d", metal_version);
+        }
+        else if (apple_family > 0)
+        {
+            snprintf(buffer, buffer_size, "Metal (Apple%d)", apple_family);
+        }
+    }
+}
+
 extern "C" bool SentinelPushMetalGpuInfo(lua_State* L, bool push_api_fields)
 {
     @autoreleasepool
@@ -67,7 +114,9 @@ extern "C" bool SentinelPushMetalGpuInfo(lua_State* L, bool push_api_fields)
         if (push_api_fields)
         {
             PushStringField(L, "api_type", "Metal");
-            PushStringField(L, "version", "Metal");
+            char version[32];
+            FormatMetalVersion(device, version, sizeof(version));
+            PushStringField(L, "version", version);
         }
         // Metal device names are e.g. "Apple M2", "AMD Radeon Pro 5500M",
         // "Apple A16 GPU".
