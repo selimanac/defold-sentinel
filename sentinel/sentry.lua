@@ -32,14 +32,14 @@ local DEFAULT_MAX_BREADCRUMBS        = 100
 local DEFAULT_MAX_EVENTS_PER_PERIOD  = 10
 local DEFAULT_THROTTLE_PERIOD        = 300 -- seconds
 
--- Offline cache: events are saved before sending and resent until the server gives a final answer.
+-- Offline cache: events that can't be sent are saved and resent until the server gives a final answer.
 -- sys.save output is limited to 512 KB, so the cached JSON stays below OUTBOX_MAX_BYTES.
 local DEFAULT_MAX_CACHED_EVENTS      = 30
 local DEFAULT_CACHE_MAX_AGE          = 30 * 24 * 60 * 60 -- seconds
 local OUTBOX_FILE                    = "sentinel_outbox"
 local OUTBOX_VERSION                 = 1
 local OUTBOX_MAX_BYTES               = 400 * 1024
-local OUTBOX_TICK                    = 5   -- seconds between retry checks
+local OUTBOX_TICK                    = 1   -- seconds; each tick resends at most one cached event
 local RETRY_BACKOFF_MIN              = 30  -- seconds
 local RETRY_BACKOFF_MAX              = 300 -- seconds
 
@@ -1429,8 +1429,10 @@ end
 
 ---
 --- OFFLINE CACHE (OUTBOX)
---- Every event is saved before it is sent, and removed when the server accepts or finally rejects it.
---- Events that fail with no connection, a server error or a 429 stay cached and are resent later.
+--- An event is saved only when it fails with no connection, a server error or a 429, so an online
+--- send never touches the disk. A previous native crash is saved before it is sent, because its dump
+--- is released right after. Cached events are resent later and removed once the server accepts or
+--- finally rejects them.
 ---
 
 local outbox_flush_next
@@ -1443,6 +1445,7 @@ end
 
 --- Writes the cached events to disk. A failed write is logged and never blocks sending.
 local function outbox_save()
+    M.outbox_dirty = false
     state.cached_events = #M.outbox
     local ok, err = pcall(sys.save, M.outbox_path, { version = OUTBOX_VERSION, events = M.outbox })
     if not ok then
@@ -1533,15 +1536,40 @@ local function outbox_add(event_id, json_str)
     return true
 end
 
+--- Returns whether the retry timer is still running. It stops when the script that called init is deleted.
+-- @treturn boolean True when the timer is active
+local function outbox_timer_alive()
+    if not M.outbox_timer then
+        return false
+    end
+    local ok, info = pcall(timer.get_info, M.outbox_timer)
+    return ok and info ~= nil
+end
+
 --- Removes an event from the cache.
+-- The file is written once the cache is empty, or when resending stops on a failure, not after every
+-- removal. If the game quits in between, sent events are sent again with the same id and Sentry drops
+-- the duplicates.
 -- @tparam string event_id The event id
 local function outbox_remove(event_id)
     for i = 1, #M.outbox do
         if M.outbox[i].id == event_id then
             table.remove(M.outbox, i)
-            outbox_save()
+            state.cached_events = #M.outbox
+            M.outbox_dirty = true
+            if #M.outbox == 0 then
+                outbox_save()
+            end
             return
         end
+    end
+end
+
+--- Sends the next cached event after a successful send.
+-- While the retry timer runs, its next tick does it, so a backlog goes out one event per tick, not back to back.
+local function outbox_continue()
+    if not outbox_timer_alive() then
+        outbox_flush_next()
     end
 end
 
@@ -1563,6 +1591,11 @@ end
 --- Schedules the next retry: 30 seconds, doubling up to 5 minutes, and never before a server rate limit ends.
 -- Failures while a retry is already pending belong to the same outage and don't extend the backoff.
 local function outbox_schedule_retry()
+    -- Resending stopped: write the removals made so far.
+    if M.outbox_dirty then
+        outbox_save()
+    end
+
     local now = socket.gettime()
     if M.outbox_retry_at > now then
         M.outbox_retry_at = math.max(M.outbox_retry_at, M.rate_limited_until)
@@ -1590,21 +1623,21 @@ local function outbox_resend_done(event_id, id, err_str, status)
         outbox_remove(event_id)
         outbox_reset_backoff()
         log_print("Cached event sent: " .. id)
-        outbox_flush_next()
+        outbox_continue()
     elseif is_retry_status(status) then
         outbox_schedule_retry()
     else
         outbox_remove(event_id)
         log_print("Dropping cached event " .. event_id .. ": " .. tostring(err_str))
-        outbox_flush_next()
+        outbox_continue()
     end
 end
 
 --- Resends the oldest cached event that is not already being sent.
--- Each success sends the next one; the first retryable failure stops the chain until the next retry.
+-- Each success leads to the next one; the first retryable failure stops until the next retry.
 -- @treturn boolean True when a request was started
 outbox_flush_next = function()
-    if M.outbox_flushing or socket.gettime() < M.rate_limited_until then
+    if M.resend_paused or M.outbox_flushing or socket.gettime() < M.rate_limited_until then
         return false
     end
 
@@ -1626,7 +1659,7 @@ outbox_flush_next = function()
     return false
 end
 
---- Timer callback: resends cached events once the backoff has passed and the device is online.
+--- Timer callback: resends one cached event once the backoff has passed and the device is online.
 local function outbox_tick()
     if #M.outbox == 0 or M.outbox_flushing then
         return
@@ -1653,10 +1686,15 @@ local function outbox_init()
         timer.cancel(M.outbox_timer)
         M.outbox_timer = nil
     end
+    -- Write removals still waiting for a tick before the cache is reloaded.
+    if M.outbox_dirty and M.outbox_path then
+        outbox_save()
+    end
 
     M.outbox = {}
     M.sending = {}
     M.outbox_path = nil
+    M.outbox_dirty = false
     M.outbox_flushing = false
     M.outbox_offline = false
     outbox_reset_backoff()
@@ -1734,7 +1772,9 @@ local function process_and_send(event, opts, callback, kind)
     end
 
     local event_id = event.event_id
-    local cached = outbox_enabled() and outbox_add(event_id, json_str)
+    -- A previous native crash is cached before sending: its dump is released right after this call.
+    -- Any other event is cached only if its send fails, so an online send never writes to disk.
+    local cached = outbox_enabled() and opts.previous_crash == true and outbox_add(event_id, json_str)
     M.sending[event_id] = true
     send(event_id, json_str, function(id, err_str, status)
         M.sending[event_id] = nil
@@ -1748,14 +1788,14 @@ local function process_and_send(event, opts, callback, kind)
             end
             -- The server is reachable: send whatever is still cached.
             outbox_reset_backoff()
-            outbox_flush_next()
-        elseif cached then
-            if is_retry_status(status) then
+            outbox_continue()
+        elseif outbox_enabled() and is_retry_status(status) then
+            if cached or outbox_add(event_id, json_str) then
                 err_str = err_str .. ", cached for retry"
                 outbox_schedule_retry()
-            else
-                outbox_remove(event_id)
             end
+        elseif cached then
+            outbox_remove(event_id)
         end
 
         callback(id, err_str)
@@ -2085,14 +2125,30 @@ function M.init(config)
 end
 
 --- Resends cached events now instead of waiting for the next retry.
+-- The oldest event is sent immediately and the rest follow one per second.
 -- Cached events are also resent automatically: at init, after any successful send, and on a retry timer.
--- A server rate limit still applies.
+-- A server rate limit still applies, and nothing is sent while resending is paused.
 -- @treturn boolean True when a request was started
 function M.flush()
     if not state.initialized or not outbox_enabled() then
         return false
     end
+    outbox_reset_backoff()
     return outbox_flush_next()
+end
+
+--- Pauses or resumes resending cached events, for example around a level that needs every millisecond.
+-- While paused, new events are still sent as usual, and those that fail are still cached.
+-- A resend already in flight finishes. Resending continues on the next retry tick after resume.
+-- The setting is kept across init calls and can be set before init.
+-- @tparam boolean paused True to pause, false to resume
+-- @usage sentry.pause_resend(true) -- before the level
+-- @usage sentry.pause_resend(false) -- after the level
+function M.pause_resend(paused)
+    M.resend_paused = paused == true
+    if M.config and M.config.debug then
+        log_print(M.resend_paused and "Offline cache: resending paused" or "Offline cache: resending resumed")
+    end
 end
 
 --- Manually adds a breadcrumb whenever something interesting happens.
