@@ -28,6 +28,9 @@ local DEFAULT_CRASH_USER_FIELD_SIZE  = 255
 local DEFAULT_CRASH_USER_FIELD_MAX   = 32
 local DEFAULT_GPU_EXTENSIONS_LIMIT   = 128
 local CRASH_FINGERPRINT_FRAME_LIMIT  = 6
+local DEFAULT_MAX_BREADCRUMBS        = 100
+local DEFAULT_MAX_EVENTS_PER_PERIOD  = 10
+local DEFAULT_THROTTLE_PERIOD        = 300 -- seconds
 
 -- https://develop.sentry.dev/sdk/data-model/event-payloads/
 local MAX_MESSAGE_LENGTH             = 8192
@@ -812,11 +815,9 @@ local function build_native_crash_frames(backtrace, modules)
 end
 
 local function build_native_crash_fingerprint(signum, backtrace, modules)
+    -- No release or environment: the same crash must stay one issue across releases.
     local fingerprint = {
         "native",
-        tostring(sys.get_config_string("project.title") or ""),
-        tostring(M.config and M.config.release or ""),
-        tostring(M.config and M.config.environment or ""),
         tostring(signum or "")
     }
 
@@ -976,10 +977,10 @@ local function make_exception_fingerprint(err, exception)
         return nil
     end
 
+    -- No release: the same error must stay one issue across releases.
     local frame = frames[#frames]
     return {
         "lua",
-        tostring(M.config and M.config.release or ""),
         tostring(exception.type or "Error"),
         tostring(frame.filename or ""),
         tostring(frame["function"] or ""),
@@ -987,17 +988,38 @@ local function make_exception_fingerprint(err, exception)
     }
 end
 
+--- Returns a signature that identifies an exception for dedupe: type, value and top frame.
+-- @tparam table exception The exception built by `make_exception_value`
+-- @treturn string
+local function make_exception_signature(exception)
+    local frames = exception.stacktrace and exception.stacktrace.frames
+    local top = frames and frames[#frames]
+    return table.concat({
+        tostring(exception.type),
+        tostring(exception.value),
+        top and tostring(top.filename) or "",
+        top and tostring(top.lineno) or ""
+    }, "|")
+end
+
+--- Returns a number in [0, 1) without touching the game's math.randomseed.
+-- Unseeded math.random repeats the same sequence every run, so it can't be used for sampling.
+-- @treturn number
+local function random_unit()
+    return tonumber(string.sub(generate_event_id(), 1, 8), 16) / 0x100000000
+end
+
 --- This function helps to throttle the amount of messages your game is sending to not spam Sentry servers.
--- Default rate limit: 10 messages per 300 seconds.
+-- Default rate limit: `max_events_per_period` (10) events per `throttle_period` (300) seconds.
 -- @tparam table transactions A table containing transaction entries
 -- @treturn boolean Returns true if the transaction was added, false if throttled
 local function add_transaction(transactions)
     table.insert(transactions, { time = socket.gettime() })
 
-    if #transactions > 10 then
+    if #transactions > M.config.max_events_per_period then
         local time = transactions[1].time
 
-        if time > socket.gettime() - 300 then
+        if time > socket.gettime() - M.config.throttle_period then
             -- Throttle!
             table.remove(transactions) -- pop
             return false
@@ -1346,17 +1368,51 @@ local function fail_capture(opts, callback, message)
 end
 
 --- Runs the checks that can drop an event before it is built.
+-- Order: server rate limit, dedupe, sample_rate, throttle.
+-- A previous native crash skips dedupe and sampling: it is reported once and must not be lost.
+-- @tparam table opts The capture options (`err` or `msg` table)
+-- @tparam string signature Identifies the event for dedupe
 -- @treturn string|nil The reason to drop the event, or nil to continue
-local function check_capture_allowed()
+local function check_capture_allowed(opts, signature)
     if socket.gettime() < M.rate_limited_until then
         return "Rate limited by server"
     end
 
-    if not add_transaction(M.transactions) then
-        return "Too much messages per minute."
+    local exempt = opts.previous_crash == true
+
+    if M.config.dedupe and not exempt and signature == M.last_signature then
+        return "Duplicate of the previous event"
     end
 
+    if not exempt and M.config.sample_rate < 1 and random_unit() >= M.config.sample_rate then
+        return "Dropped by sample_rate"
+    end
+
+    if not add_transaction(M.transactions) then
+        return "Too many events, throttled"
+    end
+
+    M.last_signature = signature
     return nil
+end
+
+--- Runs `config.before_send` on a copy of the event.
+-- @tparam table event The finished event
+-- @treturn table|nil The event to send, or nil when before_send dropped it
+local function run_before_send(event)
+    local ok, result = pcall(M.config.before_send, copy_table(event))
+    if not ok then
+        log_print("before_send error, sending the original event: " .. tostring(result))
+        return event
+    end
+
+    if type(result) ~= "table" then
+        return nil
+    end
+
+    -- The event id travels in the envelope header too, so before_send can't change it.
+    result.event_id = event.event_id
+    return result
 end
 
 --- Adds global and per-capture data to a built event, encodes it and sends it.
@@ -1373,12 +1429,21 @@ local function process_and_send(event, opts, callback, kind)
     merge_tags(event.tags, opts.tags)
     merge_extra(event.extra, opts.extra)
 
-    if M.breadcrumbs then
-        event.breadcrumbs = M.breadcrumbs
+    if #M.breadcrumbs > 0 then
+        event.breadcrumbs = {
+            values = clone_event(M.breadcrumbs)
+        }
     end
 
     if next(event.extra) == nil then
         event.extra = nil
+    end
+
+    if M.config.before_send then
+        event = run_before_send(event)
+        if event == nil then
+            return fail_capture(opts, callback, "Dropped by before_send")
+        end
     end
 
     local encode_ok, json_str = pcall(json.encode, event)
@@ -1532,6 +1597,7 @@ function M.report_previous_crash(event_overrides)
     safe_call(crash.release, handle)
 
     local event = make_hard_crash_callback_error(report)
+    event.previous_crash = true
     event.tags = {
         kind = "defold_crash",
         platform = tostring(SYS_INFO.system_name)
@@ -1589,6 +1655,12 @@ end
 -- @tparam[opt] string config.environment The environment. This string is freeform. E.g., 'staging' vs 'prod'
 -- @tparam[opt] table config.user User information to include with events
 -- @tparam[opt=true] boolean config.infer_ip Let the server record the sender's IP address as user.ip_address; also adds application_path to extra
+-- @tparam[opt=true] boolean config.dedupe Drop an event identical to the previous one (same exception or message)
+-- @tparam[opt=1] number config.sample_rate Fraction of events to send, 0 to 1. A previous native crash is always sent
+-- @tparam[opt] function config.before_send Called with a copy of each event; return the event (changed or not) to send it, or nil to drop it
+-- @tparam[opt=100] number config.max_breadcrumbs Number of breadcrumbs kept and sent with each event
+-- @tparam[opt=10] number config.max_events_per_period Client-side throttle: events allowed per throttle_period
+-- @tparam[opt=300] number config.throttle_period Client-side throttle window in seconds
 -- @tparam[opt=8192] number config.crash_extra_text_limit Text limit for encoded native crash fields
 -- @tparam[opt] table config.crash_user_field_names Optional name-to-index mapping for crash user fields
 -- @tparam[opt] table config.previous_crash_event Optional event overrides for previous native crash reports
@@ -1626,6 +1698,22 @@ function M.init(config)
     if type(M.config.infer_ip) ~= "boolean" then
         M.config.infer_ip = true
     end
+    if type(M.config.dedupe) ~= "boolean" then
+        M.config.dedupe = true
+    end
+    if type(M.config.sample_rate) ~= "number" then
+        M.config.sample_rate = 1
+    end
+    if type(M.config.max_breadcrumbs) ~= "number" then
+        M.config.max_breadcrumbs = DEFAULT_MAX_BREADCRUMBS
+    end
+    if type(M.config.max_events_per_period) ~= "number" then
+        M.config.max_events_per_period = DEFAULT_MAX_EVENTS_PER_PERIOD
+    end
+    if type(M.config.throttle_period) ~= "number" then
+        M.config.throttle_period = DEFAULT_THROTTLE_PERIOD
+    end
+    assert(M.config.before_send == nil or type(M.config.before_send) == "function", "`config.before_send` should be a function.")
     if type(M.config.release) ~= "string" or M.config.release == "" then
         M.config.release = make_default_release()
     end
@@ -1648,6 +1736,8 @@ function M.init(config)
 
     M.transactions = {}
     M.rate_limited_until = 0
+    M.last_signature = nil
+    M.breadcrumbs = {}
 
     M.config.extra = M.config.extra or {}
     M.config.tags = M.config.tags or {}
@@ -1686,20 +1776,35 @@ function M.add_breadcrumb(breadcrumb)
         return false
     end
 
-    if M.breadcrumbs == nil then
-        M.breadcrumbs = {}
+    -- Copy so the caller can reuse its table without changing stored breadcrumbs.
+    local stored = copy_table(breadcrumb)
+    if type(stored) ~= "table" then
+        stored = {}
+    end
+    if stored.timestamp == nil then
+        stored.timestamp = socket.gettime()
     end
 
-    if type(breadcrumb) ~= "table" then
-        breadcrumb = {}
-    end
-    breadcrumb.timestamp = socket.gettime()
-
-    table.insert(M.breadcrumbs, breadcrumb)
-    if #M.breadcrumbs > 10 then
+    table.insert(M.breadcrumbs, stored)
+    while #M.breadcrumbs > M.config.max_breadcrumbs do
         table.remove(M.breadcrumbs, 1)
     end
 
+    return true
+end
+
+--- Sets the user sent with every following event, replacing `config.user`.
+-- With `config.infer_ip`, `ip_address` is filled in by the server unless set here.
+-- https://develop.sentry.dev/sdk/data-model/event-payloads/user/
+---@param user table|nil User fields such as id, username, email, ip_address; nil clears the user
+---@return boolean ok false when Sentinel isn't initialized
+-- @usage sentry.set_user({ id = "12345", username = "player_one" })
+function M.set_user(user)
+    if type(M.config) ~= "table" then
+        return false
+    end
+
+    M.config.user = copy_table(user)
     return true
 end
 
@@ -1768,7 +1873,8 @@ function M.capture_exception(err)
     err = clone_event(err)
     local callback = wrap_capture_callback(err.callback)
 
-    local drop_reason = check_capture_allowed()
+    local exception = make_exception_value(err)
+    local drop_reason = check_capture_allowed(err, "exception|" .. make_exception_signature(exception))
     if drop_reason then
         return fail_capture(err, callback, drop_reason)
     end
@@ -1792,7 +1898,6 @@ function M.capture_exception(err)
         event.level = "error"
     end
 
-    local exception = make_exception_value(err)
     event.message = trim_text(err.message or "Error", MAX_MESSAGE_LENGTH)
     event.exception = {
         values = {
@@ -1833,15 +1938,17 @@ function M.capture_message(msg)
     msg = clone_event(msg)
     local callback = wrap_capture_callback(msg.callback)
 
-    local drop_reason = check_capture_allowed()
+    local message = trim_text(msg.message or "N/A", MAX_MESSAGE_LENGTH)
+    local level = msg.level or "info"
+    local drop_reason = check_capture_allowed(msg, "message|" .. level .. "|" .. message)
     if drop_reason then
         return fail_capture(msg, callback, drop_reason)
     end
 
     local event = new_event()
 
-    event.message = trim_text(msg.message or "N/A", MAX_MESSAGE_LENGTH)
-    event.level = msg.level or "info"
+    event.message = message
+    event.level = level
 
     return process_and_send(event, msg, callback, "Message")
 end
