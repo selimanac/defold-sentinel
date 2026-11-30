@@ -32,6 +32,17 @@ local DEFAULT_MAX_BREADCRUMBS        = 100
 local DEFAULT_MAX_EVENTS_PER_PERIOD  = 10
 local DEFAULT_THROTTLE_PERIOD        = 300 -- seconds
 
+-- Offline cache: events are saved before sending and resent until the server gives a final answer.
+-- sys.save output is limited to 512 KB, so the cached JSON stays below OUTBOX_MAX_BYTES.
+local DEFAULT_MAX_CACHED_EVENTS      = 30
+local DEFAULT_CACHE_MAX_AGE          = 30 * 24 * 60 * 60 -- seconds
+local OUTBOX_FILE                    = "sentinel_outbox"
+local OUTBOX_VERSION                 = 1
+local OUTBOX_MAX_BYTES               = 400 * 1024
+local OUTBOX_TICK                    = 5   -- seconds between retry checks
+local RETRY_BACKOFF_MIN              = 30  -- seconds
+local RETRY_BACKOFF_MAX              = 300 -- seconds
+
 -- https://develop.sentry.dev/sdk/data-model/event-payloads/
 local MAX_MESSAGE_LENGTH             = 8192
 local MAX_TAG_LENGTH                 = 200
@@ -89,7 +100,8 @@ local state = {
     last_status             = "Not initialized",
     last_status_success     = false,
     last_event_id           = nil,
-    last_error              = nil
+    last_error              = nil,
+    cached_events           = 0
 }
 
 --- Generates a unique event ID suitable for use in Sentry.
@@ -1159,7 +1171,7 @@ end
 
 --- Generates a callback function for handling Sentry API responses
 -- @tparam string event_id The id of the sent event, used when the response body has none
--- @tparam function on_done Called with (id, nil) on success or (nil, err_str) on failure
+-- @tparam function on_done Called with (id, nil, status) on success or (nil, err_str, status) on failure
 -- @treturn function The generated callback function
 local function request_callback(event_id, on_done)
     return function(self, id, resp)
@@ -1170,9 +1182,9 @@ local function request_callback(event_id, on_done)
             -- The envelope endpoint may answer without a body: the event is accepted either way.
             local ok, retval = pcall(json.decode, resp.response)
             if ok and type(retval) == "table" and type(retval.id) == "string" then
-                on_done(retval.id, nil)
+                on_done(retval.id, nil, status)
             else
-                on_done(event_id, nil)
+                on_done(event_id, nil, status)
             end
             return
         end
@@ -1189,7 +1201,7 @@ local function request_callback(event_id, on_done)
         if M.config.debug then
             log_print("Request failed: " .. message .. ", response: " .. tostring(resp and resp.response))
         end
-        on_done(nil, message)
+        on_done(nil, message, status)
     end
 end
 
@@ -1312,7 +1324,7 @@ end
 --- Sends the JSON-encoded event data to the Sentry server.
 -- @tparam string event_id The id of the event being sent.
 -- @tparam string json_str The JSON-encoded event data to send.
--- @tparam function callback Called with (id, nil) on success or (nil, err_str) on failure.
+-- @tparam function callback Called with (id, nil, status) on success or (nil, err_str, status) on failure.
 local function send(event_id, json_str, callback)
     local url = M.obj.server .. "?sentry_version=7&sentry_key=" .. M.obj.public_key .. "&sentry_client=" .. SENTRY_CLIENT
     local method = "POST"
@@ -1415,6 +1427,272 @@ local function run_before_send(event)
     return result
 end
 
+---
+--- OFFLINE CACHE (OUTBOX)
+--- Every event is saved before it is sent, and removed when the server accepts or finally rejects it.
+--- Events that fail with no connection, a server error or a 429 stay cached and are resent later.
+---
+
+local outbox_flush_next
+
+--- Returns whether the offline cache is active.
+-- @treturn boolean True when events are saved to disk
+local function outbox_enabled()
+    return M.outbox_path ~= nil
+end
+
+--- Writes the cached events to disk. A failed write is logged and never blocks sending.
+local function outbox_save()
+    state.cached_events = #M.outbox
+    local ok, err = pcall(sys.save, M.outbox_path, { version = OUTBOX_VERSION, events = M.outbox })
+    if not ok then
+        log_print("Offline cache save failed: " .. tostring(err))
+    end
+end
+
+--- Drops cached events that are too old, then the oldest ones over the count and size caps.
+-- @treturn number The number of dropped events
+local function outbox_prune()
+    local now = os.time()
+    local kept = {}
+    for i = 1, #M.outbox do
+        local entry = M.outbox[i]
+        if type(entry) == "table" and type(entry.id) == "string" and type(entry.json) == "string"
+            and type(entry.t) == "number" and now - entry.t <= M.config.offline_cache_max_age then
+            kept[#kept + 1] = entry
+        end
+    end
+
+    -- Keep the newest events that fit both caps.
+    local first = #kept + 1
+    local count = 0
+    local bytes = 0
+    for i = #kept, 1, -1 do
+        count = count + 1
+        bytes = bytes + string.len(kept[i].json)
+        if count > M.config.max_cached_events or bytes > OUTBOX_MAX_BYTES then
+            break
+        end
+        first = i
+    end
+
+    local result = {}
+    for i = first, #kept do
+        result[#result + 1] = kept[i]
+    end
+
+    local dropped = #M.outbox - #result
+    M.outbox = result
+    state.cached_events = #M.outbox
+    return dropped
+end
+
+--- Loads the cached events saved by a previous session.
+local function outbox_load()
+    local load_ok, data = pcall(sys.load, M.outbox_path)
+    if not load_ok then
+        log_print("Offline cache load failed: " .. tostring(data))
+    elseif data.version == OUTBOX_VERSION and type(data.events) == "table" then
+        M.outbox = data.events
+    end
+
+    local dropped = outbox_prune()
+    if dropped > 0 then
+        outbox_save()
+    end
+    if M.config.debug then
+        log_print("Offline cache file " .. M.outbox_path)
+    end
+    if #M.outbox > 0 then
+        log_print(string.format("Offline cache: %d events waiting to be sent", #M.outbox))
+    end
+end
+
+--- Saves an event before it is sent.
+-- @tparam string event_id The event id
+-- @tparam string json_str The JSON-encoded event
+-- @treturn boolean True when the event was cached
+local function outbox_add(event_id, json_str)
+    if string.len(json_str) > OUTBOX_MAX_BYTES then
+        if M.config.debug then
+            log_print("Event too large for the offline cache, sending without it: " .. event_id)
+        end
+        return false
+    end
+
+    M.outbox[#M.outbox + 1] = {
+        id = event_id,
+        t = os.time(),
+        json = json_str
+    }
+    local dropped = outbox_prune()
+    if dropped > 0 then
+        log_print(string.format("Offline cache full, dropped %d oldest events", dropped))
+    end
+    outbox_save()
+    return true
+end
+
+--- Removes an event from the cache.
+-- @tparam string event_id The event id
+local function outbox_remove(event_id)
+    for i = 1, #M.outbox do
+        if M.outbox[i].id == event_id then
+            table.remove(M.outbox, i)
+            outbox_save()
+            return
+        end
+    end
+end
+
+--- Returns whether a failed send should be retried later.
+-- No connection (status 0, also a CORS failure on HTML5), a timeout, a rate limit or a server error can succeed later.
+-- Any other status (400 bad payload, 401/403 bad DSN, 413 too large) never will.
+-- @tparam number status The HTTP status
+-- @treturn boolean True when the event stays cached
+local function is_retry_status(status)
+    return type(status) ~= "number" or status < 200 or status == 408 or status == 429 or status >= 500
+end
+
+--- Clears the retry backoff after the server was reached.
+local function outbox_reset_backoff()
+    M.outbox_backoff = 0
+    M.outbox_retry_at = 0
+end
+
+--- Schedules the next retry: 30 seconds, doubling up to 5 minutes, and never before a server rate limit ends.
+-- Failures while a retry is already pending belong to the same outage and don't extend the backoff.
+local function outbox_schedule_retry()
+    local now = socket.gettime()
+    if M.outbox_retry_at > now then
+        M.outbox_retry_at = math.max(M.outbox_retry_at, M.rate_limited_until)
+        return
+    end
+
+    local backoff = math.max(M.outbox_backoff, RETRY_BACKOFF_MIN)
+    M.outbox_retry_at = math.max(now + backoff, M.rate_limited_until)
+    M.outbox_backoff = math.min(backoff * 2, RETRY_BACKOFF_MAX)
+    if M.config.debug then
+        log_print(string.format("Offline cache: %d events, next retry in %d seconds", #M.outbox, M.outbox_retry_at - socket.gettime()))
+    end
+end
+
+--- Handles the server's answer to a resent event.
+-- @tparam string event_id The cached event id
+-- @tparam string|nil id The recorded id on success
+-- @tparam string|nil err_str The error on failure
+-- @tparam number status The HTTP status
+local function outbox_resend_done(event_id, id, err_str, status)
+    M.outbox_flushing = false
+    M.sending[event_id] = nil
+
+    if id then
+        outbox_remove(event_id)
+        outbox_reset_backoff()
+        log_print("Cached event sent: " .. id)
+        outbox_flush_next()
+    elseif is_retry_status(status) then
+        outbox_schedule_retry()
+    else
+        outbox_remove(event_id)
+        log_print("Dropping cached event " .. event_id .. ": " .. tostring(err_str))
+        outbox_flush_next()
+    end
+end
+
+--- Resends the oldest cached event that is not already being sent.
+-- Each success sends the next one; the first retryable failure stops the chain until the next retry.
+-- @treturn boolean True when a request was started
+outbox_flush_next = function()
+    if M.outbox_flushing or socket.gettime() < M.rate_limited_until then
+        return false
+    end
+
+    for i = 1, #M.outbox do
+        local entry = M.outbox[i]
+        if not M.sending[entry.id] then
+            M.outbox_flushing = true
+            M.sending[entry.id] = true
+            if M.config.debug then
+                log_print("Resending cached event " .. entry.id)
+            end
+            send(entry.id, entry.json, function(id, err_str, status)
+                outbox_resend_done(entry.id, id, err_str, status)
+            end)
+            return true
+        end
+    end
+
+    return false
+end
+
+--- Timer callback: resends cached events once the backoff has passed and the device is online.
+local function outbox_tick()
+    if #M.outbox == 0 or M.outbox_flushing then
+        return
+    end
+
+    -- Only mobile platforms report a real state; desktop is always connected.
+    if sys.get_connectivity() == sys.NETWORK_DISCONNECTED then
+        M.outbox_offline = true
+        return
+    end
+    if M.outbox_offline then
+        M.outbox_offline = false
+        outbox_reset_backoff()
+    end
+
+    if socket.gettime() >= M.outbox_retry_at then
+        outbox_flush_next()
+    end
+end
+
+--- Sets up the offline cache during init: loads saved events and starts the retry timer.
+local function outbox_init()
+    if M.outbox_timer then
+        timer.cancel(M.outbox_timer)
+        M.outbox_timer = nil
+    end
+
+    M.outbox = {}
+    M.sending = {}
+    M.outbox_path = nil
+    M.outbox_flushing = false
+    M.outbox_offline = false
+    outbox_reset_backoff()
+    state.cached_events = 0
+
+    if not M.config.offline_cache or M.config.dry_run then
+        return
+    end
+
+    local path_ok, path = pcall(sys.get_save_file, M.config.offline_cache_id, OUTBOX_FILE)
+    if not path_ok then
+        log_print("Offline cache disabled: " .. tostring(path))
+        return
+    end
+    M.outbox_path = path
+    outbox_load()
+
+    -- The timer belongs to the script that called init and stops when that script is deleted.
+    local timer_ok, handle = pcall(timer.delay, OUTBOX_TICK, true, outbox_tick)
+    if timer_ok and handle ~= timer.INVALID_TIMER_HANDLE then
+        M.outbox_timer = handle
+    else
+        log_print("Offline cache retry timer unavailable, cached events are resent on init and after a successful send: " .. tostring(handle))
+    end
+end
+
+--- Makes the default offline cache id from the project title.
+-- @treturn string A folder-safe id
+local function make_default_cache_id()
+    local title = string.gsub(sys.get_config_string("project.title", ""), "[^%w_%-]", "")
+    if title == "" then
+        return "defold"
+    end
+    return title
+end
+
 --- Adds global and per-capture data to a built event, encodes it and sends it.
 -- @tparam table event The event built by `new_event`
 -- @tparam table opts The capture options (`err` or `msg` table)
@@ -1454,9 +1732,30 @@ local function process_and_send(event, opts, callback, kind)
     if M.config.debug then
         log_print("JSON payload " .. json_str)
     end
-    send(event.event_id, json_str, function(id, err_str)
-        if id and M.config.debug then
-            log_print(kind .. " is recorded as " .. id)
+
+    local event_id = event.event_id
+    local cached = outbox_enabled() and outbox_add(event_id, json_str)
+    M.sending[event_id] = true
+    send(event_id, json_str, function(id, err_str, status)
+        M.sending[event_id] = nil
+
+        if id then
+            if M.config.debug then
+                log_print(kind .. " is recorded as " .. id)
+            end
+            if cached then
+                outbox_remove(event_id)
+            end
+            -- The server is reachable: send whatever is still cached.
+            outbox_reset_backoff()
+            outbox_flush_next()
+        elseif cached then
+            if is_retry_status(status) then
+                err_str = err_str .. ", cached for retry"
+                outbox_schedule_retry()
+            else
+                outbox_remove(event_id)
+            end
         end
 
         callback(id, err_str)
@@ -1594,7 +1893,6 @@ function M.report_previous_crash(event_overrides)
     state.previous_crash_found = true
 
     local report = build_crash_report(handle)
-    safe_call(crash.release, handle)
 
     local event = make_hard_crash_callback_error(report)
     event.previous_crash = true
@@ -1607,7 +1905,10 @@ function M.report_previous_crash(event_overrides)
     apply_event_overrides(event, M.config.previous_crash_event)
     apply_event_overrides(event, event_overrides)
 
+    -- Release the dump only after the capture: by then the event is in the offline cache,
+    -- so a crash reported while offline is not lost.
     local ok, captured = pcall(M.capture_exception, event)
+    safe_call(crash.release, handle)
     if not ok then
         state.previous_crash_reported = false
         local message = "Previous native crash capture failed: " .. tostring(captured)
@@ -1661,6 +1962,10 @@ end
 -- @tparam[opt=100] number config.max_breadcrumbs Number of breadcrumbs kept and sent with each event
 -- @tparam[opt=10] number config.max_events_per_period Client-side throttle: events allowed per throttle_period
 -- @tparam[opt=300] number config.throttle_period Client-side throttle window in seconds
+-- @tparam[opt=true] boolean config.offline_cache Save events to disk and resend them when sending fails (offline, server error, 429)
+-- @tparam[opt=30] number config.max_cached_events Maximum number of cached events; the oldest are dropped first
+-- @tparam[opt=2592000] number config.offline_cache_max_age Cached events older than this many seconds are dropped
+-- @tparam[opt] string config.offline_cache_id Save-file folder for the cache (sys.get_save_file). Defaults to project.title
 -- @tparam[opt=8192] number config.crash_extra_text_limit Text limit for encoded native crash fields
 -- @tparam[opt] table config.crash_user_field_names Optional name-to-index mapping for crash user fields
 -- @tparam[opt] table config.previous_crash_event Optional event overrides for previous native crash reports
@@ -1714,6 +2019,18 @@ function M.init(config)
     if type(M.config.throttle_period) ~= "number" then
         M.config.throttle_period = DEFAULT_THROTTLE_PERIOD
     end
+    if type(M.config.offline_cache) ~= "boolean" then
+        M.config.offline_cache = true
+    end
+    if type(M.config.max_cached_events) ~= "number" then
+        M.config.max_cached_events = DEFAULT_MAX_CACHED_EVENTS
+    end
+    if type(M.config.offline_cache_max_age) ~= "number" then
+        M.config.offline_cache_max_age = DEFAULT_CACHE_MAX_AGE
+    end
+    if type(M.config.offline_cache_id) ~= "string" or M.config.offline_cache_id == "" then
+        M.config.offline_cache_id = make_default_cache_id()
+    end
     assert(M.config.before_send == nil or type(M.config.before_send) == "function", "`config.before_send` should be a function.")
     if type(M.config.release) ~= "string" or M.config.release == "" then
         M.config.release = make_default_release()
@@ -1744,6 +2061,7 @@ function M.init(config)
     M.config.tags = M.config.tags or {}
     M.device_info = collect_device_info()
     M.gpu_info = collect_gpu_info()
+    outbox_init()
 
     if M.config.set_error_handler then
         sys.set_error_handler(error_handler)
@@ -1760,7 +2078,21 @@ function M.init(config)
         M.report_previous_crash()
     end
 
+    -- Send events cached by a previous session.
+    outbox_flush_next()
+
     return true
+end
+
+--- Resends cached events now instead of waiting for the next retry.
+-- Cached events are also resent automatically: at init, after any successful send, and on a retry timer.
+-- A server rate limit still applies.
+-- @treturn boolean True when a request was started
+function M.flush()
+    if not state.initialized or not outbox_enabled() then
+        return false
+    end
+    return outbox_flush_next()
 end
 
 --- Manually adds a breadcrumb whenever something interesting happens.

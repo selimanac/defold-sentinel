@@ -31,7 +31,8 @@ Sentinel 1.4 follows the current [Sentry event protocol](https://develop.sentry.
 - **Envelope endpoint.** Events are sent to `/api/<project>/envelope/` with `sentry_client=sentinel.defold/<version>`. The server's rate limits (`X-Sentry-Rate-Limits`, `Retry-After`, 429) are respected. Set `transport = "store"` for old self-hosted servers that have no envelope endpoint.
 - **IP address.** With `infer_ip = true` (the default), events ask the server to record the sender's IP as `user.ip_address`. Set `infer_ip = false` to keep IP addresses out of events.
 - **Event platform** is `"other"` instead of `"javascript"`, and events include an `sdk` block.
-- **New options:** `before_send`, `sample_rate`, `dedupe`, `max_breadcrumbs`, `max_events_per_period`, `throttle_period`, `transport`, `infer_ip`. New function: `sentry.set_user()`.
+- **Offline caching.** Events that can't be sent (no connection, server error, 429) are saved to disk and resent later, in the same session or after a restart. A previous native crash is no longer lost when the app starts offline. See [Offline Caching](#offline-caching).
+- **New options:** `before_send`, `sample_rate`, `dedupe`, `max_breadcrumbs`, `max_events_per_period`, `throttle_period`, `transport`, `infer_ip`, `offline_cache`, `max_cached_events`, `offline_cache_max_age`, `offline_cache_id`. New functions: `sentry.set_user()`, `sentry.flush()`.
 - **HTML5 requests are no longer compressed** by default, because GlitchTip's CORS rules block the `Content-Encoding` header. See `compress_requests`.
 - **Breadcrumbs.** Up to 100 are kept (was 10). `add_breadcrumb` copies your table instead of storing it, and keeps a `timestamp` you set.
 - Tag keys and values are cut to 200 characters and kept on one line. Messages are cut to 8192 characters. `extra` values such as functions or vectors are sent as strings instead of breaking the JSON encoder.
@@ -148,7 +149,8 @@ end
     last_status = "Sentry initialized",
     last_status_success = true,
     last_event_id = "event-id",
-    last_error = nil
+    last_error = nil,
+    cached_events = 0 -- events waiting in the offline cache
 }
 ```
 
@@ -294,6 +296,10 @@ Sentinel does not add CPU/RAM tags. Set `collect_device_info = false` to disable
     max_breadcrumbs = 100,
     max_events_per_period = 10,  -- client-side throttle...
     throttle_period = 300,       -- ...per this many seconds
+    offline_cache = true,        -- save events and resend them when sending fails
+    max_cached_events = 30,
+    offline_cache_max_age = 2592000, -- 30 days, in seconds
+    offline_cache_id = "project-title", -- sys.get_save_file() folder
     collect_gpu_info = true,
     gpu_extensions_limit = 128,
     collect_device_info = true,
@@ -347,6 +353,32 @@ An event goes through these steps, and the capture callback gets `nil, reason` w
 5. `before_send` (`"Dropped by before_send"`): it gets a copy of the event and returns the event to send, or `nil` to drop it. If it raises an error, the original event is sent.
 
 A previous native crash skips `dedupe` and `sample_rate`.
+
+### Offline Caching
+
+With `offline_cache = true` (the default), every event is saved to disk (`sys.get_save_file(offline_cache_id, "sentinel_outbox")`, IndexedDB on HTML5) before it is sent:
+
+- **Accepted (200):** removed from the cache.
+- **No connection, timeout, 5xx or 429:** kept. The capture callback gets the error with `", cached for retry"` appended.
+- **Any other error (400, 401/403, 413):** removed, because sending it again can't succeed.
+
+Cached events are resent oldest first:
+
+- when `sentry.init()` runs, so events from an offline session are sent on the next launch;
+- after any successful send;
+- by a retry timer: 30 seconds after a failure, doubling up to 5 minutes. On mobile, it waits while `sys.get_connectivity()` reports no network and retries as soon as the network is back;
+- when you call `sentry.flush()`.
+
+Resent events keep their original id and timestamp. They don't go through `dedupe`, `sample_rate`, the throttle or `before_send` again, and the capture callback is not called again. While the server's rate limit is active, nothing is resent.
+
+The cache keeps at most `max_cached_events` events and about 400 KB of data, and drops events older than `offline_cache_max_age`. The oldest events are dropped first. Nothing is cached when `dry_run = true`.
+
+A previous native crash is saved to the cache before its dump is released, so a crash is still reported if the next launch is offline.
+
+Notes:
+
+- The retry timer belongs to the script that calls `sentry.init()`. Call it from a script that lives for the whole game (for example a main or loader script). If that script is deleted, cached events are still sent on the next init and after the next successful send.
+- On HTML5, a request blocked by CORS looks the same as no connection, so those events stay cached until they expire. Check the browser console if `cached_events` keeps growing.
 
 Capture callbacks are protected with `pcall()`, so a callback error will not break the HTTP response path. Successful sends update `get_state().last_event_id`; request/decode/status failures update `get_state().last_error`.
 
