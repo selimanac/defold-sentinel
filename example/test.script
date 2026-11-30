@@ -242,9 +242,45 @@ local function report_previous_crash()
 	return false
 end
 
+-- DEBUG
+local function test_gpu_info()
+	local native_module = rawget(_G, "sentinel_native")
+	if type(native_module) ~= "table" or type(native_module.get_gpu_info) ~= "function" then
+		set_status("GPU info skipped: sentinel_native not available on this platform")
+		return false
+	end
+
+	local ok, gpu_info = pcall(native_module.get_gpu_info)
+	if not ok then
+		set_status("GPU info FAILED: get_gpu_info() raised " .. tostring(gpu_info))
+		return false
+	end
+
+	pprint(gpu_info)
+
+	if type(gpu_info) ~= "table" then
+		set_status("GPU info FAILED: expected table, got " .. type(gpu_info))
+		return false
+	end
+
+	if type(gpu_info.name) ~= "string" or gpu_info.name == "" then
+		set_status("GPU info FAILED: name is " .. tostring(gpu_info.name))
+		return false
+	end
+
+	print("GPU: " .. gpu_info.name)
+	print("GPU vendor: " .. tostring(gpu_info.vendor_name) .. " (" .. tostring(gpu_info.vendor_id) .. ")")
+	print("GPU device id: " .. tostring(gpu_info.device_id))
+	print("GPU API: " .. tostring(gpu_info.api_type) .. " " .. tostring(gpu_info.version))
+	print("GPU driver: " .. tostring(gpu_info.driver) .. " " .. tostring(gpu_info.driver_version))
+
+	set_status("GPU info OK: " .. gpu_info.name)
+	return true
+end
+
 local function show_controls()
-	set_label("Sentinel test: M message, E Lua error, D crash dump, R report crash, S state")
-	print("SENTRY TEST CONTROLS: M message, E Lua error, D crash dump, R report crash, S state")
+	set_label("Sentinel test: M message, E Lua error, D crash dump, R report crash, S state, G GPU info")
+	print("SENTRY TEST CONTROLS: M message, E Lua error, D crash dump, R report crash, S state, G GPU info")
 end
 
 function init(self)
@@ -256,8 +292,12 @@ function init(self)
 	show_controls()
 	init_sentry()
 
-	pprint(sentinel_native.get_gpu_info())
-	pprint(sentinel_native.get_device_info())
+	test_gpu_info()
+
+	local native_module = rawget(_G, "sentinel_native")
+	if type(native_module) == "table" and type(native_module.get_device_info) == "function" then
+		pprint(native_module.get_device_info())
+	end
 end
 
 function final(self)
@@ -289,6 +329,8 @@ function on_input(self, action_id, action)
 		report_previous_crash()
 	elseif action_id == hash("key_s") then
 		print_sentry_state()
+	elseif action_id == hash("key_g") then
+		test_gpu_info()
 	end
 end
 

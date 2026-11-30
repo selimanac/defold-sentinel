@@ -209,6 +209,19 @@ This improves grouping for previous Defold native crash reports. It is not full 
 
 By default, Sentinel collects GPU information once during `sentry.init()` and attaches it to every event. Portable data comes from Defold's `graphics.get_adapter_info()`. Desktop builds also expose `sentinel_native.get_gpu_info()` to collect best-effort active adapter strings and IDs from the native backend.
 
+```lua
+local gpu_info = sentinel_native.get_gpu_info()
+if gpu_info then
+    print("GPU: " .. gpu_info.name)
+end
+```
+
+Whenever `get_gpu_info()` returns a table, `name` is a non-empty string. Per platform:
+
+- **Windows**: OpenGL strings, or DXGI adapter description/IDs/dedicated memory.
+- **macOS**: OpenGL strings, or the Metal default device.
+- **Linux**: OpenGL strings (`glGetString`, resolved at runtime) or a Vulkan physical-device query (name, IDs, API and driver version), depending on the active backend. Missing fields are then filled from `/sys/class/drm`: PCI IDs, kernel `driver`, `/sys/module/<driver>/version` and, as a last resort, a name from `pci.ids`. On multi-GPU systems, the DRM card matching the active adapter is preferred, then the `boot_vga` card. No GL or Vulkan library is linked; nothing is loaded that the engine has not already loaded.
+
 Events include normalized Sentry GPU data in `contexts.gpu`, including `name`, `vendor_name`, `vendor_id`, `id`, `device_id`, `version`, `driver_version`, `api_type`, `memory_size`, `max_texture_size`, `supports_compute_shaders`, and `supports_draw_call_instancing` when available.
 
 Verbose Defold adapter data is stored in `extra.defold_graphics`: `family`, `version_major`, `version_minor`, `limits`, `features`, `extensions`, `extensions_count`, and `extensions_truncated`. `gpu_extensions_limit` defaults to `128` to keep payloads bounded. Set `collect_gpu_info = false` to disable this collection.
