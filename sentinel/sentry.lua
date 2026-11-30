@@ -523,6 +523,60 @@ local function collect_native_device_info()
     return device_info
 end
 
+--- Starts or stops recording engine warnings and errors as breadcrumbs (`config.log_breadcrumbs`).
+-- Release builds raise the engine log level to warnings, so print() and info lines stay as cheap as without a listener.
+local function log_capture_init()
+    local native_module = rawget(_G, "sentinel_native")
+    M.log_capture = false
+    if type(native_module) ~= "table" then
+        if M.config.log_breadcrumbs and M.config.debug then
+            log_print("Log breadcrumbs unavailable: sentinel_native is missing")
+        end
+        return
+    end
+
+    if M.config.log_breadcrumbs then
+        M.log_capture = safe_call(native_module.start_log_capture, not ENGINE_INFO.is_debug) == true
+    else
+        -- A capture started before sys.reboot may still be registered.
+        safe_call(native_module.stop_log_capture)
+    end
+end
+
+local function by_timestamp(a, b)
+    return (tonumber(a.timestamp) or 0) < (tonumber(b.timestamp) or 0)
+end
+
+--- Returns the breadcrumbs for an event: the manual ones, plus the captured engine log lines when enabled.
+-- @tparam table opts The capture options (`err` or `msg` table)
+-- @treturn table Breadcrumbs, oldest first, at most `max_breadcrumbs`. Shares entries with `M.breadcrumbs`
+local function collect_breadcrumbs(opts)
+    -- The previous native crash belongs to another session; the log buffer holds this one.
+    if not M.log_capture or opts.previous_crash == true then
+        return M.breadcrumbs
+    end
+
+    local log_breadcrumbs = safe_call(rawget(_G, "sentinel_native").get_log_breadcrumbs)
+    if type(log_breadcrumbs) ~= "table" or #log_breadcrumbs == 0 then
+        return M.breadcrumbs
+    end
+
+    for i = 1, #M.breadcrumbs do
+        log_breadcrumbs[#log_breadcrumbs + 1] = M.breadcrumbs[i]
+    end
+    table.sort(log_breadcrumbs, by_timestamp)
+
+    local overflow = #log_breadcrumbs - M.config.max_breadcrumbs
+    if overflow <= 0 then
+        return log_breadcrumbs
+    end
+    local trimmed = {}
+    for i = overflow + 1, #log_breadcrumbs do
+        trimmed[#trimmed + 1] = log_breadcrumbs[i]
+    end
+    return trimmed
+end
+
 local function make_device_context(native_info, include_free_memory)
     if type(native_info) ~= "table" then
         return nil
@@ -1745,9 +1799,10 @@ local function process_and_send(event, opts, callback, kind)
     merge_tags(event.tags, opts.tags)
     merge_extra(event.extra, opts.extra)
 
-    if #M.breadcrumbs > 0 then
+    local breadcrumbs = collect_breadcrumbs(opts)
+    if #breadcrumbs > 0 then
         event.breadcrumbs = {
-            values = clone_event(M.breadcrumbs)
+            values = clone_event(breadcrumbs)
         }
     end
 
@@ -2000,6 +2055,7 @@ end
 -- @tparam[opt=1] number config.sample_rate Fraction of events to send, 0 to 1. A previous native crash is always sent
 -- @tparam[opt] function config.before_send Called with a copy of each event; return the event (changed or not) to send it, or nil to drop it
 -- @tparam[opt=100] number config.max_breadcrumbs Number of breadcrumbs kept and sent with each event
+-- @tparam[opt=false] boolean config.log_breadcrumbs Add the last 64 engine warnings and errors (never print or info lines) to each event's breadcrumbs. In release builds this raises the engine log level to warnings
 -- @tparam[opt=10] number config.max_events_per_period Client-side throttle: events allowed per throttle_period
 -- @tparam[opt=300] number config.throttle_period Client-side throttle window in seconds
 -- @tparam[opt=true] boolean config.offline_cache Save events to disk and resend them when sending fails (offline, server error, 429)
@@ -2053,6 +2109,9 @@ function M.init(config)
     if type(M.config.max_breadcrumbs) ~= "number" then
         M.config.max_breadcrumbs = DEFAULT_MAX_BREADCRUMBS
     end
+    if type(M.config.log_breadcrumbs) ~= "boolean" then
+        M.config.log_breadcrumbs = false
+    end
     if type(M.config.max_events_per_period) ~= "number" then
         M.config.max_events_per_period = DEFAULT_MAX_EVENTS_PER_PERIOD
     end
@@ -2102,6 +2161,7 @@ function M.init(config)
     M.device_info = collect_device_info()
     M.gpu_info = collect_gpu_info()
     outbox_init()
+    log_capture_init()
 
     if M.config.set_error_handler then
         sys.set_error_handler(error_handler)

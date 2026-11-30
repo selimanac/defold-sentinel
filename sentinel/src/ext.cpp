@@ -6,6 +6,9 @@
 #define MODULE_NAME "sentinel_native"
 
 #include <dmsdk/sdk.h>
+#include <dmsdk/dlib/log.h>
+#include <dmsdk/dlib/mutex.h>
+#include <dmsdk/dlib/time.h>
 #include <dmsdk/graphics/graphics.h>
 
 #include <assert.h>
@@ -1697,9 +1700,219 @@ static int GetDeviceInfo(lua_State* L)
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// Engine log breadcrumbs
+//
+// A dmLog listener keeps the last warnings and errors in a fixed ring buffer.
+// Lua reads the buffer only when an event is captured. The listener runs on
+// the log thread (desktop, mobile) or synchronously (HTML5), so it never
+// touches Lua and only copies into the buffer under a mutex.
+//
+// A registered listener makes the engine format every line that passes the
+// global log level, even in release. Release builds therefore raise the level
+// to warnings, so print() and info lines still stop at one comparison.
+// ---------------------------------------------------------------------------
+
+static const uint32_t LOG_CAPACITY     = 64;
+static const uint32_t LOG_DOMAIN_SIZE  = 16;
+static const uint32_t LOG_MESSAGE_SIZE = 256;
+
+struct LogEntry
+{
+    double   m_Timestamp;
+    uint32_t m_Severity;
+    char     m_Domain[LOG_DOMAIN_SIZE];
+    char     m_Message[LOG_MESSAGE_SIZE];
+};
+
+struct LogCapture
+{
+    LogEntry        m_Entries[LOG_CAPACITY];
+    dmMutex::HMutex m_Mutex;
+    uint32_t        m_Next;
+    uint32_t        m_Count;
+    LogSeverity     m_SavedLevel;
+    bool            m_Registered;
+    bool            m_LevelRaised;
+};
+
+static LogCapture g_LogCapture;
+
+static void CopyTruncated(char* dst, uint32_t dst_size, const char* src, uint32_t src_len)
+{
+    uint32_t n = src_len < dst_size - 1 ? src_len : dst_size - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+// Skips the "SEVERITY:DOMAIN: " prefix the engine adds to every line.
+static const char* SkipLogPrefix(const char* text, const char* domain)
+{
+    const char* colon = strchr(text, ':');
+    if (!colon)
+    {
+        return text;
+    }
+    size_t domain_len = strlen(domain);
+    const char* after = colon + 1;
+    if (strncmp(after, domain, domain_len) == 0 && after[domain_len] == ':' && after[domain_len + 1] == ' ')
+    {
+        return after + domain_len + 2;
+    }
+    return text;
+}
+
+static void OnLogLine(LogSeverity severity, const char* domain, const char* formatted_string)
+{
+    if (severity < LOG_SEVERITY_WARNING || !formatted_string)
+    {
+        return;
+    }
+    if (!domain)
+    {
+        domain = "";
+    }
+
+    const char* message = SkipLogPrefix(formatted_string, domain);
+    uint32_t message_len = (uint32_t)strlen(message);
+    while (message_len > 0 && (message[message_len - 1] == '\n' || message[message_len - 1] == '\r'))
+    {
+        --message_len;
+    }
+    double timestamp = (double)dmTime::GetTime() / 1000000.0;
+
+    dmMutex::Lock(g_LogCapture.m_Mutex);
+    LogEntry* entry = &g_LogCapture.m_Entries[g_LogCapture.m_Next];
+    entry->m_Timestamp = timestamp;
+    entry->m_Severity  = (uint32_t)severity;
+    CopyTruncated(entry->m_Domain, LOG_DOMAIN_SIZE, domain, (uint32_t)strlen(domain));
+    CopyTruncated(entry->m_Message, LOG_MESSAGE_SIZE, message, message_len);
+    g_LogCapture.m_Next = (g_LogCapture.m_Next + 1) % LOG_CAPACITY;
+    if (g_LogCapture.m_Count < LOG_CAPACITY)
+    {
+        ++g_LogCapture.m_Count;
+    }
+    dmMutex::Unlock(g_LogCapture.m_Mutex);
+}
+
+static void StopLogCaptureInternal()
+{
+    if (g_LogCapture.m_Registered)
+    {
+        dmLogUnregisterListener(OnLogLine);
+        g_LogCapture.m_Registered = false;
+    }
+    if (g_LogCapture.m_LevelRaised)
+    {
+        dmLogSetLevel(g_LogCapture.m_SavedLevel);
+        g_LogCapture.m_LevelRaised = false;
+    }
+}
+
+// start_log_capture(raise_level): registers the listener once and clears the buffer.
+// raise_level (release builds) lifts the global log level to warnings.
+static int StartLogCapture(lua_State* L)
+{
+    DM_LUA_STACK_CHECK(L, 1);
+    bool raise_level = lua_toboolean(L, 1) != 0;
+
+    if (!g_LogCapture.m_Mutex)
+    {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+
+    dmMutex::Lock(g_LogCapture.m_Mutex);
+    g_LogCapture.m_Next  = 0;
+    g_LogCapture.m_Count = 0;
+    dmMutex::Unlock(g_LogCapture.m_Mutex);
+
+    if (raise_level && !g_LogCapture.m_LevelRaised)
+    {
+        LogSeverity level = dmLogGetLevel();
+        if (level < LOG_SEVERITY_WARNING)
+        {
+            g_LogCapture.m_SavedLevel  = level;
+            g_LogCapture.m_LevelRaised = true;
+            dmLogSetLevel(LOG_SEVERITY_WARNING);
+        }
+    }
+
+    if (!g_LogCapture.m_Registered)
+    {
+        dmLogRegisterListener(OnLogLine);
+        g_LogCapture.m_Registered = true;
+    }
+
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+static int StopLogCapture(lua_State* L)
+{
+    DM_LUA_STACK_CHECK(L, 0);
+    StopLogCaptureInternal();
+    return 0;
+}
+
+static const char* LogSeverityName(uint32_t severity)
+{
+    switch (severity)
+    {
+        case LOG_SEVERITY_WARNING: return "warning";
+        case LOG_SEVERITY_ERROR:   return "error";
+        case LOG_SEVERITY_FATAL:   return "fatal";
+        default:                   return "info";
+    }
+}
+
+// get_log_breadcrumbs(): the captured lines as Sentry breadcrumbs, oldest first.
+static int GetLogBreadcrumbs(lua_State* L)
+{
+    DM_LUA_STACK_CHECK(L, 1);
+    lua_newtable(L);
+    if (!g_LogCapture.m_Mutex)
+    {
+        return 1;
+    }
+
+    char category[sizeof("defold.") + LOG_DOMAIN_SIZE];
+    dmMutex::Lock(g_LogCapture.m_Mutex);
+    uint32_t count = g_LogCapture.m_Count;
+    uint32_t first = (g_LogCapture.m_Next + LOG_CAPACITY - count) % LOG_CAPACITY;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const LogEntry* entry = &g_LogCapture.m_Entries[(first + i) % LOG_CAPACITY];
+
+        memcpy(category, "defold.", 7);
+        uint32_t n = 7;
+        for (const char* c = entry->m_Domain; *c != '\0'; ++c)
+        {
+            category[n++] = (char)tolower((unsigned char)*c);
+        }
+        category[n] = '\0';
+
+        lua_newtable(L);
+        lua_pushnumber(L, entry->m_Timestamp);
+        lua_setfield(L, -2, "timestamp");
+        lua_pushstring(L, LogSeverityName(entry->m_Severity));
+        lua_setfield(L, -2, "level");
+        lua_pushstring(L, category);
+        lua_setfield(L, -2, "category");
+        lua_pushstring(L, entry->m_Message);
+        lua_setfield(L, -2, "message");
+        lua_rawseti(L, -2, (int)(i + 1));
+    }
+    dmMutex::Unlock(g_LogCapture.m_Mutex);
+    return 1;
+}
+
 static const luaL_reg SentinelNative_methods[] = {
     { "get_gpu_info", GetGpuInfo },
     { "get_device_info", GetDeviceInfo },
+    { "start_log_capture", StartLogCapture },
+    { "stop_log_capture", StopLogCapture },
+    { "get_log_breadcrumbs", GetLogBreadcrumbs },
     { 0, 0 }
 };
 
@@ -1713,6 +1926,8 @@ static void LuaInit(lua_State* L)
 
 static dmExtension::Result AppInitializeSentinel(dmExtension::AppParams* params)
 {
+    memset(&g_LogCapture, 0, sizeof(g_LogCapture));
+    g_LogCapture.m_Mutex = dmMutex::New();
     return dmExtension::RESULT_OK;
 }
 
@@ -1724,6 +1939,13 @@ static dmExtension::Result InitializeSentinel(dmExtension::Params* params)
 
 static dmExtension::Result AppFinalizeSentinel(dmExtension::AppParams* params)
 {
+    // Unregistering waits for a listener call in progress, so the mutex can go after it.
+    StopLogCaptureInternal();
+    if (g_LogCapture.m_Mutex)
+    {
+        dmMutex::Delete(g_LogCapture.m_Mutex);
+        g_LogCapture.m_Mutex = 0;
+    }
     return dmExtension::RESULT_OK;
 }
 

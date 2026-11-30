@@ -32,7 +32,7 @@ Sentinel 1.4 follows the current [Sentry event protocol](https://develop.sentry.
 - **IP address.** With `infer_ip = true` (the default), events ask the server to record the sender's IP as `user.ip_address`. Set `infer_ip = false` to keep IP addresses out of events.
 - **Event platform** is `"other"` instead of `"javascript"`, and events include an `sdk` block.
 - **Offline caching.** Events that can't be sent (no connection, server error, 429) are saved to disk and resent later, in the same session or after a restart. A previous native crash is no longer lost when the app starts offline. See [Offline Caching](#offline-caching).
-- **New options:** `before_send`, `sample_rate`, `dedupe`, `max_breadcrumbs`, `max_events_per_period`, `throttle_period`, `transport`, `infer_ip`, `offline_cache`, `max_cached_events`, `offline_cache_max_age`, `offline_cache_id`. New functions: `sentry.set_user()`, `sentry.flush()`, `sentry.pause_resend()`.
+- **New options:** `before_send`, `sample_rate`, `dedupe`, `max_breadcrumbs`, `max_events_per_period`, `throttle_period`, `transport`, `infer_ip`, `offline_cache`, `max_cached_events`, `offline_cache_max_age`, `offline_cache_id`, `log_breadcrumbs`. New functions: `sentry.set_user()`, `sentry.flush()`, `sentry.pause_resend()`.
 - **HTML5 requests are no longer compressed** by default, because GlitchTip's CORS rules block the `Content-Encoding` header. See `compress_requests`.
 - **Breadcrumbs.** Up to 100 are kept (was 10). `add_breadcrumb` copies your table instead of storing it, and keeps a `timestamp` you set.
 - Tag keys and values are cut to 200 characters and kept on one line. Messages are cut to 8192 characters. `extra` values such as functions or vectors are sent as strings instead of breaking the JSON encoder.
@@ -126,6 +126,26 @@ sentry.capture_message(
 ```
 
 ![Example Sentry Issue](example_sentry_issue.png)
+
+### Engine Log Breadcrumbs
+
+Set `log_breadcrumbs = true` to add the engine's recent warnings and errors to each event, for example a missing resource or a message sent to an instance that doesn't exist. It is off by default.
+
+```lua
+sentry.init({
+    dsn = "YOUR_DSN_URL",
+    log_breadcrumbs = true
+})
+```
+
+Each line becomes a breadcrumb with `level` `"warning"`, `"error"` or `"fatal"`, a `category` such as `"defold.gameobject"`, and the message text. They are merged with your own breadcrumbs by time, and `max_breadcrumbs` applies to the total. `before_send` sees them, so you can filter them there.
+
+- **Only warnings and errors.** `print()`, `pprint()` and info lines are never recorded.
+- **Release builds:** Sentinel raises the engine log level to warnings. Without that, a log listener makes the engine format every `print()` line even in release. With it, `print()` costs the same as with the option off. As a side effect, info lines no longer reach `log.txt` (`project.write_log`) or other log listeners in release. Debug builds keep the normal log level.
+- **Memory:** the last 64 lines are kept in a fixed native buffer, read only when an event is captured.
+- **Timing:** on desktop and mobile the engine delivers log lines on its log thread, so a line logged in the same frame as an error may arrive too late for that event.
+- **Native crashes:** the buffer is in memory, so it doesn't survive a hard crash and isn't added to the previous native crash report.
+- **Platforms:** needs the native extension (all supported platforms, including HTML5).
 
 ### Runtime State And Crash APIs
 
@@ -294,6 +314,7 @@ Sentinel does not add CPU/RAM tags. Set `collect_device_info = false` to disable
     dedupe = true,               -- drop an event identical to the previous one
     before_send = nil,           -- function(event) return event (or nil to drop) end
     max_breadcrumbs = 100,
+    log_breadcrumbs = false,     -- add engine warnings and errors as breadcrumbs
     max_events_per_period = 10,  -- client-side throttle...
     throttle_period = 300,       -- ...per this many seconds
     offline_cache = true,        -- save events and resend them when sending fails
