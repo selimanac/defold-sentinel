@@ -10,7 +10,7 @@ local M                              = {}
 
 local LOG_PREFIX                     = "SENTINEL: "
 local LOGGER_NAME                    = "sentinel"
-local VERSION                        = "1.3.3"
+local VERSION                        = "1.4.0"
 local USER_AGENT                     = "sentinel-sentry/" .. VERSION
 local SDK_NAME                       = "sentinel.defold"
 local SENTRY_CLIENT                  = SDK_NAME .. "/" .. VERSION
@@ -1638,7 +1638,7 @@ end
 -- @tparam[opt=false] boolean config.debug Turn on to debug and check what data Sentinel sends
 -- @tparam[opt=false] boolean config.dry_run If true, don't actually send data to Sentry
 -- @tparam[opt="envelope"] string config.transport "envelope" (default) or "store" for old self-hosted servers
--- @tparam[opt=true] boolean config.compress_requests Compress outgoing Sentry requests with deflate
+-- @tparam[opt] boolean config.compress_requests Compress outgoing Sentry requests with deflate. Defaults to true, and to false on HTML5
 -- @tparam[opt=true] boolean config.collect_gpu_info Collect Defold/native GPU context once during init
 -- @tparam[opt=128] number config.gpu_extensions_limit Maximum number of graphics extensions stored in event.extra.defold_graphics
 -- @tparam[opt=true] boolean config.collect_device_info Collect native CPU/RAM device context
@@ -1681,7 +1681,8 @@ function M.init(config)
         M.config.load_previous_crash = true
     end
     if type(M.config.compress_requests) ~= "boolean" then
-        M.config.compress_requests = true
+        -- In a browser, Content-Encoding needs the server's CORS preflight to allow it; GlitchTip's doesn't.
+        M.config.compress_requests = not html5
     end
     if type(M.config.collect_gpu_info) ~= "boolean" then
         M.config.collect_gpu_info = true

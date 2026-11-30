@@ -21,6 +21,21 @@ Sentry.io is a paid system, but it has a free plan for developers to track up to
 | Device context | Adds best-effort desktop CPU/RAM fields to `contexts.device` |
 | Native minidump/Crashpad-style capture and full symbolication | Not Implemented ❌ |
 
+## Changes in 1.4
+
+Sentinel 1.4 follows the current [Sentry event protocol](https://develop.sentry.dev/sdk/data-model/event-payloads/). Most changes need nothing from you, but a few change how events look on the server:
+
+- **Issues regroup once.** Lua and native-crash fingerprints no longer include the release, the environment or the project title, so the same error stays one issue across releases. After upgrading, existing errors open as new issues one time.
+- **Static tags moved to contexts.** The `sys_info.*`, `engine_info.*`, `project.version` and `application_path` tags are gone. Their data is now in `contexts.os`, `contexts.device`, `contexts.app`, `contexts.runtime` and `contexts.culture`, and `application_path` is in `extra` (only when `infer_ip` is on). Saved searches, alerts or dashboards that filter on the old tags must be updated. The only static tag left is `engine.debug`.
+- **Exception shape.** Lua errors have the type `LuaError` and the error message as the value, so the issue title is the message instead of the whole traceback. Errors from the Defold error handler use the mechanism `defold.error_handler`. If no Lua frames can be parsed, the raw traceback is in `extra.lua_traceback`.
+- **Envelope endpoint.** Events are sent to `/api/<project>/envelope/` with `sentry_client=sentinel.defold/<version>`. The server's rate limits (`X-Sentry-Rate-Limits`, `Retry-After`, 429) are respected. Set `transport = "store"` for old self-hosted servers that have no envelope endpoint.
+- **IP address.** With `infer_ip = true` (the default), events ask the server to record the sender's IP as `user.ip_address`. Set `infer_ip = false` to keep IP addresses out of events.
+- **Event platform** is `"other"` instead of `"javascript"`, and events include an `sdk` block.
+- **New options:** `before_send`, `sample_rate`, `dedupe`, `max_breadcrumbs`, `max_events_per_period`, `throttle_period`, `transport`, `infer_ip`. New function: `sentry.set_user()`.
+- **HTML5 requests are no longer compressed** by default, because GlitchTip's CORS rules block the `Content-Encoding` header. See `compress_requests`.
+- **Breadcrumbs.** Up to 100 are kept (was 10). `add_breadcrumb` copies your table instead of storing it, and keeps a `timestamp` you set.
+- Tag keys and values are cut to 200 characters and kept on one line. Messages are cut to 8192 characters. `extra` values such as functions or vectors are sent as strings instead of breaking the JSON encoder.
+
 ## Installation & Usage
 
 You can use Sentinel in your own project by adding this project as a [Defold library dependency](http://www.defold.com/manuals/libraries/).
@@ -67,9 +82,15 @@ function init(self)
         -- Optional. If omitted, Sentinel uses project.title@project.version.
         release = sys.get_config_string("sentinel.sentry_release", ""),
 
-        -- Outgoing Sentry requests are compressed with Defold zlib/deflate by default.
-        -- Set this to false to send plain JSON instead.
-        compress_requests = true
+        -- Optional. Look at or change every event before it's sent; return nil to drop it.
+        before_send = function(event)
+            event.tags.store = "steam"
+            return event
+        end,
+
+        -- Outgoing Sentry requests are compressed with Defold zlib/deflate by default
+        -- (not on HTML5). Set this to false to send plain JSON instead.
+        compress_requests = not html5
     })
 end
 ```
@@ -87,6 +108,9 @@ sentry.add_breadcrumb(
 sentry.set_tag("my_info", "Amount of gold")
 sentry.set_extra("frametime", 100)
 sentry.set_extra("cheater", true)
+
+-- Identify the player in every following event. Pass nil to clear it.
+sentry.set_user({ id = "12345", username = "player_one" })
 
 sentry.capture_message(
     {
@@ -175,16 +199,20 @@ All `crash.*` calls are guarded. On platforms where Defold's `crash` module is m
 
 When `set_error_handler = true`, Sentinel installs `sys.set_error_handler()` and captures uncaught Lua errors.
 
-Lua errors are sent as Sentry exception events with parsed Lua stack frames. Sentinel also sets a custom fingerprint from release, error type, file, function, and line so errors from different Lua locations do not group only by the message title.
+Lua errors are sent as Sentry exception events with the type `LuaError`, the error message as the value, and parsed Lua stack frames. Sentinel also sets a custom fingerprint from the error type, file, function, and line so errors from different Lua locations do not group only by the message title. The fingerprint has no release, so the same error stays one issue across releases.
 
 Errors captured by the Defold error handler are marked with:
 
 ```lua
 mechanism = {
-    type = "lua",
+    type = "defold.error_handler",
     handled = false
 }
 ```
+
+Errors sent with `sentry.capture_exception()` use `type = "generic"` and `handled = not fatal`.
+
+With `dedupe = true` (the default), an error that is identical to the previous event (same type, message and top frame) is dropped, so an error raised every frame is sent once.
 
 The Sentry level remains `"error"` unless you explicitly pass `fatal = true` to `sentry.capture_exception()`.
 
@@ -200,7 +228,8 @@ Previous Defold native crash reports are sent as fatal exception events with:
 - the same cached device and GPU context used by normal Lua events
 - native stack frames generated from `crash.get_backtrace()`
 - module-relative frame keys generated from `crash.get_modules()`
-- a native crash fingerprint based on project, release, environment, signal, and top native frames
+- a native crash fingerprint based on the signal and top native frames (no release, so a crash stays one issue across releases)
+- always sent: `sample_rate` and `dedupe` don't apply to it
 - extras for `signum`, `extra_data`, `backtrace_json`, `backtrace_count`, `modules_json`, `module_count`, `sys_fields_json`, and `user_fields_json`
 
 This improves grouping for previous Defold native crash reports. It is not full native symbolication: addresses stored only in extras are not enough for dSYM/PDB symbolication, and Defold's Lua `crash` API does not provide complete Sentry debug-image metadata here.
@@ -256,7 +285,15 @@ Sentinel does not add CPU/RAM tags. Set `collect_device_info = false` to disable
     dsn = "YOUR_DSN_URL",
     debug = false,
     dry_run = false,
-    compress_requests = true,
+    transport = "envelope",      -- or "store" for old self-hosted servers
+    compress_requests = true,    -- false on HTML5
+    infer_ip = true,             -- let the server record the sender's IP as user.ip_address
+    sample_rate = 1,             -- fraction of events to send, 0 to 1
+    dedupe = true,               -- drop an event identical to the previous one
+    before_send = nil,           -- function(event) return event (or nil to drop) end
+    max_breadcrumbs = 100,
+    max_events_per_period = 10,  -- client-side throttle...
+    throttle_period = 300,       -- ...per this many seconds
     collect_gpu_info = true,
     gpu_extensions_limit = 128,
     collect_device_info = true,
@@ -301,6 +338,16 @@ sentry.init({
 })
 ```
 
+An event goes through these steps, and the capture callback gets `nil, reason` when one of them drops it:
+
+1. Server rate limit (`"Rate limited by server"`): set from the server's `X-Sentry-Rate-Limits` or `Retry-After` headers, or 60 seconds after a 429.
+2. `dedupe` (`"Duplicate of the previous event"`).
+3. `sample_rate` (`"Dropped by sample_rate"`).
+4. Client-side throttle (`"Too many events, throttled"`): at most `max_events_per_period` events per `throttle_period` seconds.
+5. `before_send` (`"Dropped by before_send"`): it gets a copy of the event and returns the event to send, or `nil` to drop it. If it raises an error, the original event is sent.
+
+A previous native crash skips `dedupe` and `sample_rate`.
+
 Capture callbacks are protected with `pcall()`, so a callback error will not break the HTTP response path. Successful sends update `get_state().last_event_id`; request/decode/status failures update `get_state().last_error`.
 
 ### The `game.project` Settings:
@@ -337,6 +384,10 @@ Setting the `sentinel.sentry_dsn_html5` option initializes Sentry JavaScript SDK
 Sentinel compresses Lua `http.request` payloads with Defold's `zlib.deflate()` by default and sends them with
 `Content-Encoding: deflate`. Set `compress_requests = false` in `sentry.init()` if you need to disable request
 compression.
+
+On HTML5, compression is off by default. A browser can only send `Content-Encoding` to another origin when the server's
+CORS preflight allows that header. sentry.io allows it, but GlitchTip (and possibly other self-hosted servers) doesn't,
+and the browser then blocks the request. Only set `compress_requests = true` on HTML5 if your server allows it.
 
 Sentinel collects GPU context by default. Set `collect_gpu_info = false` in `sentry.init()` to disable it, or lower
 `gpu_extensions_limit` if you want smaller event payloads.
