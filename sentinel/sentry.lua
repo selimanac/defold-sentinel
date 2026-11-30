@@ -29,29 +29,54 @@ local DEFAULT_CRASH_USER_FIELD_MAX   = 32
 local DEFAULT_GPU_EXTENSIONS_LIMIT   = 128
 local CRASH_FINGERPRINT_FRAME_LIMIT  = 6
 
--- Tags derived from APP_PATH/ENGINE_INFO/SYS_INFO never change for the life of the process, so they're computed once here instead of on every event.
-local STATIC_TAGS                    = {}
+-- https://develop.sentry.dev/sdk/data-model/event-payloads/
+local MAX_MESSAGE_LENGTH             = 8192
+local MAX_TAG_LENGTH                 = 200
+local MAX_EXTRA_DEPTH                = 8
+local UUID_VARIANT_CHARS             = { "8", "9", "a", "b" }
+
+-- Contexts derived from ENGINE_INFO/SYS_INFO never change for the life of the process, so they're computed once here instead of on every event.
+-- https://develop.sentry.dev/sdk/data-model/event-payloads/contexts/
+local STATIC_CONTEXTS                = {}
 do
-    if string.len(APP_PATH) > 0 then
-        STATIC_TAGS["application_path"] = APP_PATH
+    -- On HTML5 the server derives the OS and browser from the request's User-Agent.
+    if not html5 then
+        STATIC_CONTEXTS.os = {
+            name = SYS_INFO.system_name,
+            version = SYS_INFO.system_version
+        }
     end
 
-    for k, v in pairs(ENGINE_INFO) do
-        local s = tostring(v)
-        if string.len(s) > 0 then
-            STATIC_TAGS["engine_info." .. k] = s
-        end
-    end
+    -- Desktop platforms report device_model and manufacturer as empty strings.
+    local device_model = SYS_INFO.device_model ~= "" and SYS_INFO.device_model or nil
+    STATIC_CONTEXTS.device = {
+        name = device_model or SYS_INFO.system_name,
+        model = device_model,
+        manufacturer = SYS_INFO.manufacturer ~= "" and SYS_INFO.manufacturer or nil
+    }
 
-    for k, v in pairs(SYS_INFO) do
-        local s = tostring(v)
-        if string.len(s) > 0 and k ~= "system_version" then
-            STATIC_TAGS["sys_info." .. k] = s
-        end
-    end
+    STATIC_CONTEXTS.app = {
+        app_name = sys.get_config_string("project.title", ""),
+        app_version = sys.get_config_string("project.version", "")
+    }
 
-    STATIC_TAGS["project.version"] = sys.get_config_string("project.version")
+    STATIC_CONTEXTS.runtime = {
+        name = "Defold",
+        version = ENGINE_INFO.version,
+        build = ENGINE_INFO.version_sha1
+    }
+
+    local locale = SYS_INFO.language
+    if SYS_INFO.territory ~= "" then
+        locale = locale .. "-" .. SYS_INFO.territory
+    end
+    STATIC_CONTEXTS.culture = {
+        locale = locale
+    }
 end
+-- Counter and per-process salt that keep event ids unique without touching the game's math.randomseed.
+local event_id_counter               = 0
+local EVENT_ID_SALT                  = tostring({}) .. tostring(os.time()) .. tostring(os.clock()) .. tostring(socket.gettime())
 
 local state = {
     initialized             = false,
@@ -65,14 +90,21 @@ local state = {
 }
 
 --- Generates a unique event ID suitable for use in Sentry.
--- This function creates a 32-character hexadecimal string based on the current time and random numbers.
--- @treturn string A 32-character hexadecimal string representing the event ID.
+-- Hashes the time, a per-process salt (includes a table address, which differs between runs) and a counter,
+-- then sets the UUID4 version and variant nibbles.
+-- @treturn string 32 lowercase hex characters
 local function generate_event_id()
-    local h = hash_to_hex(hash(tostring(socket.gettime()) .. string.format("%07x", math.random(0, 0xfffffff))))
+    event_id_counter = event_id_counter + 1
+    local seed = EVENT_ID_SALT .. "|" .. tostring(socket.gettime()) .. "|" .. tostring(os.clock()) .. "|" .. tostring(event_id_counter) .. "|" .. tostring(math.random())
+
+    local h = hash_to_hex(hash(seed))
     while string.len(h) < 32 do
-        h = h .. hash_to_hex(hash(string.format("%07x", math.random(0, 0xfffffff))))
+        h = h .. hash_to_hex(hash(h .. "|" .. seed))
     end
-    return string.sub(h, 1, 32)
+    h = string.lower(h)
+
+    local variant = UUID_VARIANT_CHARS[(tonumber(string.sub(h, 17, 17), 16) % 4) + 1]
+    return string.sub(h, 1, 12) .. "4" .. string.sub(h, 14, 16) .. variant .. string.sub(h, 18, 32)
 end
 
 --- Logs a message via `print`. If running in HTML5 and not in debug mode, it uses `console.log`.
@@ -194,17 +226,52 @@ local function wrap_capture_callback(callback)
     end
 end
 
---- Merges key-value pairs from `src` table into `dest`. Copies non-empty string values from src to dest.
+--- Returns true when a table is a plain 1..n array, which JSON can encode as a list.
+-- @tparam table value
+-- @treturn boolean
+local function is_sequence(value)
+    local count = 0
+    for _ in pairs(value) do
+        count = count + 1
+    end
+    return count == #value
+end
+
+--- Makes a value safe for `event.extra`: keeps JSON types and nested tables, converts the rest to strings.
+-- Tables that are not plain arrays get string keys, so mixed tables still encode.
+-- @tparam any value
+-- @tparam number depth Current nesting depth, starting at 1
+-- @treturn any
+local function sanitize_extra(value, depth)
+    local value_type = type(value)
+    if value_type == "string" or value_type == "number" or value_type == "boolean" then
+        return value
+    end
+    if value_type ~= "table" then
+        return tostring(value)
+    end
+    if depth >= MAX_EXTRA_DEPTH then
+        return "[max depth]"
+    end
+
+    local result = {}
+    local keep_keys = is_sequence(value)
+    for key, item in pairs(value) do
+        result[keep_keys and key or tostring(key)] = sanitize_extra(item, depth + 1)
+    end
+    return result
+end
+
+--- Merges `src` into `event.extra`, keeping nested tables.
 -- @tparam table dest The destination table to merge into.
--- @tparam table src The source table to merge from if not nil.
-local function merge_kv(dest, src)
-    if src then
-        for k, v in pairs(src) do
-            local s = tostring(v)
-            if string.len(s) > 0 then
-                dest[k] = s
-            end
-        end
+-- @tparam table|nil src The source table to merge from.
+local function merge_extra(dest, src)
+    if type(src) ~= "table" then
+        return
+    end
+
+    for key, value in pairs(src) do
+        dest[tostring(key)] = sanitize_extra(value, 1)
     end
 end
 
@@ -270,17 +337,41 @@ local function set_present_field(dest, key, value)
     dest[key] = value
 end
 
+--- Makes a tag key or value single-line and at most 200 characters.
+-- @tparam any value
+-- @treturn string
+local function sanitize_tag_text(value)
+    local text = (string.gsub(tostring(value), "[\r\n]+", " "))
+    if string.len(text) > MAX_TAG_LENGTH then
+        text = string.sub(text, 1, MAX_TAG_LENGTH)
+    end
+    return text
+end
+
 local function set_tag_field(tags, key, value)
     if value == nil then
         return
     end
 
-    local text = tostring(value)
+    local text = sanitize_tag_text(value)
     if text == "" then
         return
     end
 
-    tags[key] = text
+    tags[sanitize_tag_text(key)] = text
+end
+
+--- Merges `src` into `event.tags` through `set_tag_field`.
+-- @tparam table dest The destination table to merge into.
+-- @tparam table|nil src The source table to merge from.
+local function merge_tags(dest, src)
+    if type(src) ~= "table" then
+        return
+    end
+
+    for key, value in pairs(src) do
+        set_tag_field(dest, key, value)
+    end
 end
 
 local function get_gpu_extensions_limit()
@@ -508,17 +599,12 @@ local function collect_gpu_info()
 end
 
 local function apply_device_info(event)
-    if type(M.device_info) ~= "table" then
-        return
+    local device_context = copy_table(STATIC_CONTEXTS.device)
+    if type(M.device_info) == "table" then
+        copy_kv(device_context, M.device_info)
+        set_present_field(device_context, "free_memory", refresh_device_free_memory())
     end
 
-    local device_context = copy_table(M.device_info)
-    set_present_field(device_context, "free_memory", refresh_device_free_memory())
-    if next(device_context) == nil then
-        return
-    end
-
-    event.contexts = event.contexts or {}
     event.contexts.device = device_context
 end
 
@@ -853,11 +939,12 @@ local function parse_lua_traceback_frames(traceback)
 end
 
 local function make_exception_value(err)
+    -- https://develop.sentry.dev/sdk/data-model/event-payloads/exception/
     local exception = {
-        type = err.type or err.message or "Error",
-        value = err.value or err.traceback or err.message or "Error",
+        type = err.type or "LuaError",
+        value = trim_text(err.value or err.message or "Error", MAX_MESSAGE_LENGTH),
         mechanism = err.mechanism or {
-            type = err.source or "generic",
+            type = "generic",
             handled = not err.fatal
         }
     }
@@ -1091,20 +1178,40 @@ local function new_event()
     local event = {}
     event.event_id = generate_event_id()
     event.timestamp = socket.gettime()
-    -- 'javascript' says Sentry server to catch user IP from request. TODO: ask Sentry devs about this issue.
-    event.platform = "javascript" -- important!
+    event.platform = "other"
     event.logger = LOGGER_NAME
+    event.sdk = {
+        name = SDK_NAME,
+        version = VERSION,
+        settings = {
+            infer_ip = M.config.infer_ip and "auto" or "never"
+        }
+    }
 
     event.release = M.config.release
     event.dist = M.config.dist
     event.environment = M.config.environment
-    event.user = M.config.user
 
-    event.tags = {}
+    -- https://develop.sentry.dev/sdk/data-model/event-payloads/user/#automatic-ip-addresses
+    local user = copy_table(M.config.user) or {}
+    if M.config.infer_ip and user.ip_address == nil then
+        user.ip_address = "{{auto}}"
+    end
+    if next(user) ~= nil then
+        event.user = user
+    end
+
+    event.tags = {
+        ["engine.debug"] = tostring(ENGINE_INFO.is_debug)
+    }
     event.extra = {}
+    if M.config.infer_ip and APP_PATH ~= "" then
+        event.extra.application_path = APP_PATH
+    end
 
-    for k, v in pairs(STATIC_TAGS) do
-        event.tags[k] = v
+    event.contexts = copy_table(STATIC_CONTEXTS)
+    if M.config.dist then
+        event.contexts.app.app_build = M.config.dist
     end
 
     if html5 then
@@ -1112,12 +1219,6 @@ local function new_event()
             url = html5.run("window.location.href"),
             headers = {
                 ["User-Agent"] = html5.run("window.navigator.userAgent")
-            }
-        }
-    else
-        event.contexts = {
-            os = {
-                name = SYS_INFO.system_name
             }
         }
     end
@@ -1266,11 +1367,11 @@ end
 -- @treturn boolean true when the request was started
 -- @treturn string|nil Error message on failure
 local function process_and_send(event, opts, callback, kind)
-    merge_kv(event.tags, M.config.tags)
-    merge_kv(event.extra, M.config.extra)
+    merge_tags(event.tags, M.config.tags)
+    merge_extra(event.extra, M.config.extra)
 
-    merge_kv(event.tags, opts.tags)
-    merge_kv(event.extra, opts.extra)
+    merge_tags(event.tags, opts.tags)
+    merge_extra(event.extra, opts.extra)
 
     if M.breadcrumbs then
         event.breadcrumbs = M.breadcrumbs
@@ -1304,7 +1405,7 @@ local function error_handler(source, message, traceback)
         message = message,
         traceback = traceback,
         mechanism = {
-            type = source or "lua",
+            type = "defold.error_handler",
             handled = false
         }
     }
@@ -1487,6 +1588,7 @@ end
 -- @tparam[opt] string config.dist The distribution. Used to disambiguate build or deployment variants
 -- @tparam[opt] string config.environment The environment. This string is freeform. E.g., 'staging' vs 'prod'
 -- @tparam[opt] table config.user User information to include with events
+-- @tparam[opt=true] boolean config.infer_ip Let the server record the sender's IP address as user.ip_address; also adds application_path to extra
 -- @tparam[opt=8192] number config.crash_extra_text_limit Text limit for encoded native crash fields
 -- @tparam[opt] table config.crash_user_field_names Optional name-to-index mapping for crash user fields
 -- @tparam[opt] table config.previous_crash_event Optional event overrides for previous native crash reports
@@ -1520,6 +1622,9 @@ function M.init(config)
     end
     if type(M.config.crash_extra_text_limit) ~= "number" then
         M.config.crash_extra_text_limit = DEFAULT_CRASH_EXTRA_TEXT_LIMIT
+    end
+    if type(M.config.infer_ip) ~= "boolean" then
+        M.config.infer_ip = true
     end
     if type(M.config.release) ~= "string" or M.config.release == "" then
         M.config.release = make_default_release()
@@ -1688,13 +1793,17 @@ function M.capture_exception(err)
     end
 
     local exception = make_exception_value(err)
-    event.message = err.message or "Error"
+    event.message = trim_text(err.message or "Error", MAX_MESSAGE_LENGTH)
     event.exception = {
         values = {
             exception
         }
     }
     event.fingerprint = make_exception_fingerprint(err, exception)
+
+    if not exception.stacktrace and type(err.traceback) == "string" then
+        event.extra.lua_traceback = trim_text(err.traceback, MAX_MESSAGE_LENGTH)
+    end
 
     set_tag_field(event.tags, "source", err.source)
 
@@ -1731,7 +1840,7 @@ function M.capture_message(msg)
 
     local event = new_event()
 
-    event.message = msg.message or "N/A"
+    event.message = trim_text(msg.message or "N/A", MAX_MESSAGE_LENGTH)
     event.level = msg.level or "info"
 
     return process_and_send(event, msg, callback, "Message")
