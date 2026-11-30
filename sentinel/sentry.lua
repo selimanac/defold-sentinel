@@ -10,8 +10,14 @@ local M                              = {}
 
 local LOG_PREFIX                     = "SENTINEL: "
 local LOGGER_NAME                    = "sentinel"
-local VERSION                        = "1.3.2"
+local VERSION                        = "1.3.3"
 local USER_AGENT                     = "sentinel-sentry/" .. VERSION
+local SDK_NAME                       = "sentinel.defold"
+local SENTRY_CLIENT                  = SDK_NAME .. "/" .. VERSION
+
+-- https://develop.sentry.dev/sdk/expected-features/rate-limiting/
+local DEFAULT_RATE_LIMIT_SECONDS     = 60
+local RATE_LIMIT_CATEGORIES          = { error = true, default = true }
 
 local APP_PATH                       = sys.get_application_path()
 local ENGINE_INFO                    = sys.get_engine_info()
@@ -962,8 +968,10 @@ local function parse_dsn(dsn, obj)
         obj.host = host
         obj.port = port
 
-        obj.request_uri = string.format("%sapi/%s/store/", obj.path, obj.project_id)
-        obj.server = string.format("%s://%s:%d%s", obj.protocol, obj.host, obj.port, obj.request_uri)
+        obj.base_url = string.format("%s://%s:%d", obj.protocol, obj.host, obj.port)
+        obj.envelope_uri = string.format("%sapi/%s/envelope/", obj.path, obj.project_id)
+        -- Deprecated by Sentry, kept as a fallback for old self-hosted servers.
+        obj.store_uri = string.format("%sapi/%s/store/", obj.path, obj.project_id)
 
         return obj
     end
@@ -971,38 +979,108 @@ local function parse_dsn(dsn, obj)
     return nil, "failed to parse DSN string"
 end
 
---- Generates a callback function for handling Sentry API responses
--- @tparam function|nil next The optional callback function to be called after processing the response
--- @treturn function The generated callback function
--- @usage local callback = request_callback(function(id, err) print(id, err) end)
-local function request_callback(next)
-    return function(self, id, resp)
-        if type(resp) == "table" and resp.status == 200 then
-            local ok, retval = pcall(json.decode, resp.response)
-            if ok and type(retval) == "table" then
-                -- valid response
-                if next then
-                    next(retval.id, nil)
-                end
-            elseif ok then
-                -- decoded, but not the expected shape
-                if next then
-                    next(nil, "Unexpected response body")
-                end
-            else
-                -- error
-                if next then
-                    next(nil, "Decode error: " .. tostring(retval))
-                end
-            end
-        else
-            if M.config.debug then
-                log_print("Invalid request, response status " .. tostring(resp and resp.status))
-            end
-            if next then
-                next(nil, "Response status " .. tostring(resp and resp.status))
+--- Returns true when a rate limit category list applies to error events.
+-- @tparam string categories Semicolon-separated categories; empty means all categories
+-- @treturn boolean
+local function rate_limit_applies_to_errors(categories)
+    if categories == "" then
+        return true
+    end
+
+    for category in string.gmatch(categories, "[^;]+") do
+        if RATE_LIMIT_CATEGORIES[category] then
+            return true
+        end
+    end
+
+    return false
+end
+
+--- Returns how many seconds error events must wait, based on a server response.
+-- `X-Sentry-Rate-Limits` wins over `Retry-After`; a 429 without either waits 60 s.
+-- @tparam number|nil status HTTP status
+-- @tparam table|nil headers Response headers
+-- @treturn number Seconds to wait, 0 when not limited
+local function parse_rate_limit_headers(status, headers)
+    local normalized = {}
+    if type(headers) == "table" then
+        for key, value in pairs(headers) do
+            normalized[string.lower(tostring(key))] = tostring(value)
+        end
+    end
+
+    -- Format: retry_after:categories:scope:reason_code:namespaces[, ...]
+    local limits = normalized["x-sentry-rate-limits"]
+    if limits and limits ~= "" then
+        local wait = 0
+        for entry in string.gmatch(limits, "[^,]+") do
+            local retry_after, categories = string.match(entry, "^%s*([%d%.]+):([^:]*)")
+            local seconds = tonumber(retry_after)
+            if seconds and seconds > wait and rate_limit_applies_to_errors(categories) then
+                wait = seconds
             end
         end
+        return wait
+    end
+
+    if status == 429 then
+        return tonumber(normalized["retry-after"]) or DEFAULT_RATE_LIMIT_SECONDS
+    end
+
+    return 0
+end
+
+--- Applies the server's rate limits from a response to `M.rate_limited_until`.
+-- @tparam number|nil status HTTP status
+-- @tparam table|nil headers Response headers
+-- @treturn number Seconds to wait, 0 when not limited
+local function apply_rate_limit_headers(status, headers)
+    local wait = parse_rate_limit_headers(status, headers)
+    if wait > 0 then
+        local limited_until = socket.gettime() + wait
+        if limited_until > M.rate_limited_until then
+            M.rate_limited_until = limited_until
+        end
+        if M.config.debug then
+            log_print(string.format("Rate limited by server for %d s", math.ceil(wait)))
+        end
+    end
+    return wait
+end
+
+--- Generates a callback function for handling Sentry API responses
+-- @tparam string event_id The id of the sent event, used when the response body has none
+-- @tparam function on_done Called with (id, nil) on success or (nil, err_str) on failure
+-- @treturn function The generated callback function
+local function request_callback(event_id, on_done)
+    return function(self, id, resp)
+        local status = resp and resp.status
+        apply_rate_limit_headers(status, resp and resp.headers)
+
+        if status == 200 then
+            -- The envelope endpoint may answer without a body: the event is accepted either way.
+            local ok, retval = pcall(json.decode, resp.response)
+            if ok and type(retval) == "table" and type(retval.id) == "string" then
+                on_done(retval.id, nil)
+            else
+                on_done(event_id, nil)
+            end
+            return
+        end
+
+        local message
+        if status == 413 then
+            message = "Event too large"
+        elseif status == 429 then
+            message = "Rate limited by server"
+        else
+            message = "Response status " .. tostring(status)
+        end
+
+        if M.config.debug then
+            log_print("Request failed: " .. message .. ", response: " .. tostring(resp and resp.response))
+        end
+        on_done(nil, message)
     end
 end
 
@@ -1087,34 +1165,137 @@ local function compress_post_data(post_data, headers)
     return compressed_data
 end
 
+--- Wraps an event payload in a Sentry envelope.
+-- https://develop.sentry.dev/sdk/data-model/envelopes/
+-- @tparam string event_id The event id
+-- @tparam string json_str The JSON-encoded event
+-- @treturn string The envelope body
+local function build_envelope(event_id, json_str)
+    local envelope_header = json.encode({
+        event_id = event_id,
+        sent_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        sdk = {
+            name = SDK_NAME,
+            version = VERSION
+        }
+    })
+    local item_header = json.encode({
+        type = "event",
+        length = string.len(json_str)
+    })
+    return envelope_header .. "\n" .. item_header .. "\n" .. json_str .. "\n"
+end
+
 --- Sends the JSON-encoded event data to the Sentry server.
+-- @tparam string event_id The id of the event being sent.
 -- @tparam string json_str The JSON-encoded event data to send.
--- @tparam[opt] function callback A callback function to be called after the request is completed.
-local function send(json_str, callback)
-    local url = M.obj.server .. "?sentry_version=7&sentry_key=" .. M.obj.public_key
+-- @tparam function callback Called with (id, nil) on success or (nil, err_str) on failure.
+local function send(event_id, json_str, callback)
+    local url = M.obj.server .. "?sentry_version=7&sentry_key=" .. M.obj.public_key .. "&sentry_client=" .. SENTRY_CLIENT
     local method = "POST"
-    local headers = { ["Content-Type"] = "application/json" }
+    local headers = {}
+    local post_data
+    if M.config.transport == "envelope" then
+        headers["Content-Type"] = "application/x-sentry-envelope"
+        post_data = build_envelope(event_id, json_str)
+    else
+        headers["Content-Type"] = "application/json"
+        post_data = json_str
+    end
     if not html5 then
         headers["User-Agent"] = USER_AGENT
     end
-    local post_data = json_str
     local options = {
         timeout = M.config.send_timeout
     }
 
-    local cb_handler = request_callback(callback)
+    if M.config.debug and M.config.transport == "envelope" then
+        log_print("Envelope headers " .. string.sub(post_data, 1, string.len(post_data) - string.len(json_str) - 1))
+    end
+
+    local cb_handler = request_callback(event_id, callback)
     if M.config.dry_run then
         if M.config.debug then
-            log_print("Sending http request (dry run)")
+            log_print("Sending http request (dry run) to " .. url)
         end
         cb_handler(M.obj, "(dry run)", { response = json.encode({ id = "(dry run)" }), status = 200 })
     else
         post_data = compress_post_data(post_data, headers)
         if M.config.debug then
-            log_print("Sending event to " .. M.obj.server)
+            log_print("Sending event to " .. url)
         end
         http.request(url, method, cb_handler, headers, post_data, options)
     end
+end
+
+--- Reports a dropped or failed capture through the caller's callback, or the status and log.
+-- @tparam table opts The capture options (`err` or `msg` table)
+-- @tparam function callback The wrapped capture callback
+-- @tparam string message The reason
+-- @treturn boolean false
+-- @treturn string The reason
+local function fail_capture(opts, callback, message)
+    if opts.callback then
+        callback(nil, message)
+    else
+        set_status("Sentry send failed: " .. message, false)
+        log_print("Dropping the event: " .. message)
+    end
+    return false, message
+end
+
+--- Runs the checks that can drop an event before it is built.
+-- @treturn string|nil The reason to drop the event, or nil to continue
+local function check_capture_allowed()
+    if socket.gettime() < M.rate_limited_until then
+        return "Rate limited by server"
+    end
+
+    if not add_transaction(M.transactions) then
+        return "Too much messages per minute."
+    end
+
+    return nil
+end
+
+--- Adds global and per-capture data to a built event, encodes it and sends it.
+-- @tparam table event The event built by `new_event`
+-- @tparam table opts The capture options (`err` or `msg` table)
+-- @tparam function callback The wrapped capture callback
+-- @tparam string kind "Exception" or "Message", used in debug logs
+-- @treturn boolean true when the request was started
+-- @treturn string|nil Error message on failure
+local function process_and_send(event, opts, callback, kind)
+    merge_kv(event.tags, M.config.tags)
+    merge_kv(event.extra, M.config.extra)
+
+    merge_kv(event.tags, opts.tags)
+    merge_kv(event.extra, opts.extra)
+
+    if M.breadcrumbs then
+        event.breadcrumbs = M.breadcrumbs
+    end
+
+    if next(event.extra) == nil then
+        event.extra = nil
+    end
+
+    local encode_ok, json_str = pcall(json.encode, event)
+    if not encode_ok then
+        return fail_capture(opts, callback, "Event encode failed: " .. tostring(json_str))
+    end
+
+    if M.config.debug then
+        log_print("JSON payload " .. json_str)
+    end
+    send(event.event_id, json_str, function(id, err_str)
+        if id and M.config.debug then
+            log_print(kind .. " is recorded as " .. id)
+        end
+
+        callback(id, err_str)
+    end)
+    return true, nil
 end
 
 local function error_handler(source, message, traceback)
@@ -1289,6 +1470,7 @@ end
 -- @tparam string config.dsn The DSN tells the SDK where to send the events
 -- @tparam[opt=false] boolean config.debug Turn on to debug and check what data Sentinel sends
 -- @tparam[opt=false] boolean config.dry_run If true, don't actually send data to Sentry
+-- @tparam[opt="envelope"] string config.transport "envelope" (default) or "store" for old self-hosted servers
 -- @tparam[opt=true] boolean config.compress_requests Compress outgoing Sentry requests with deflate
 -- @tparam[opt=true] boolean config.collect_gpu_info Collect Defold/native GPU context once during init
 -- @tparam[opt=128] number config.gpu_extensions_limit Maximum number of graphics extensions stored in event.extra.defold_graphics
@@ -1344,11 +1526,23 @@ function M.init(config)
     end
 
     --
+    if M.config.transport ~= "store" then
+        M.config.transport = "envelope"
+    end
+
     local err
     M.obj, err = parse_dsn(M.config.dsn)
     assert(M.obj ~= nil, "Invalid DSN url: " .. tostring(err))
 
+    if M.config.transport == "envelope" then
+        M.obj.request_uri = M.obj.envelope_uri
+    else
+        M.obj.request_uri = M.obj.store_uri
+    end
+    M.obj.server = M.obj.base_url .. M.obj.request_uri
+
     M.transactions = {}
+    M.rate_limited_until = 0
 
     M.config.extra = M.config.extra or {}
     M.config.tags = M.config.tags or {}
@@ -1469,15 +1663,9 @@ function M.capture_exception(err)
     err = clone_event(err)
     local callback = wrap_capture_callback(err.callback)
 
-    if not add_transaction(M.transactions) then
-        local message = "Too much messages per minute."
-        if err.callback then
-            callback(nil, message)
-        else
-            set_status("Sentry send failed: " .. message, false)
-            log_print("Dropping the message, too much messages per minute.")
-        end
-        return false, message
+    local drop_reason = check_capture_allowed()
+    if drop_reason then
+        return fail_capture(err, callback, drop_reason)
     end
 
     local gameanalytics = rawget(_G, "gameanalytics")
@@ -1510,43 +1698,7 @@ function M.capture_exception(err)
 
     set_tag_field(event.tags, "source", err.source)
 
-    merge_kv(event.tags, M.config.tags)
-    merge_kv(event.extra, M.config.extra)
-
-    merge_kv(event.tags, err.tags)
-    merge_kv(event.extra, err.extra)
-
-    if M.breadcrumbs then
-        event.breadcrumbs = M.breadcrumbs
-    end
-
-    if next(event.extra) == nil then
-        event.extra = nil
-    end
-
-    local encode_ok, json_str = pcall(json.encode, event)
-    if not encode_ok then
-        local message = "Event encode failed: " .. tostring(json_str)
-        if err.callback then
-            callback(nil, message)
-        else
-            set_status("Sentry send failed: " .. message, false)
-            log_print("Dropping the message, event encode failed.")
-        end
-        return false, message
-    end
-
-    if M.config.debug then
-        log_print("JSON payload " .. json_str)
-    end
-    send(json_str, function(id, err_str)
-        if id and M.config.debug then
-            log_print("Exception is recorded as " .. id)
-        end
-
-        callback(id, err_str)
-    end)
-    return true, nil
+    return process_and_send(event, err, callback, "Exception")
 end
 
 --- Captures a bare message to be sent to Sentry.
@@ -1572,15 +1724,9 @@ function M.capture_message(msg)
     msg = clone_event(msg)
     local callback = wrap_capture_callback(msg.callback)
 
-    if not add_transaction(M.transactions) then
-        local message = "Too much messages per minute."
-        if msg.callback then
-            callback(nil, message)
-        else
-            set_status("Sentry send failed: " .. message, false)
-            log_print("Dropping the message, too much messages per minute.")
-        end
-        return false, message
+    local drop_reason = check_capture_allowed()
+    if drop_reason then
+        return fail_capture(msg, callback, drop_reason)
     end
 
     local event = new_event()
@@ -1588,43 +1734,15 @@ function M.capture_message(msg)
     event.message = msg.message or "N/A"
     event.level = msg.level or "info"
 
-    merge_kv(event.tags, M.config.tags)
-    merge_kv(event.extra, M.config.extra)
+    return process_and_send(event, msg, callback, "Message")
+end
 
-    merge_kv(event.tags, msg.tags)
-    merge_kv(event.extra, msg.extra)
-
-    if M.breadcrumbs then
-        event.breadcrumbs = M.breadcrumbs
-    end
-
-    if next(event.extra) == nil then
-        event.extra = nil
-    end
-
-    local encode_ok, json_str = pcall(json.encode, event)
-    if not encode_ok then
-        local message = "Event encode failed: " .. tostring(json_str)
-        if msg.callback then
-            callback(nil, message)
-        else
-            set_status("Sentry send failed: " .. message, false)
-            log_print("Dropping the message, event encode failed.")
-        end
-        return false, message
-    end
-
-    if M.config.debug then
-        log_print("JSON payload " .. json_str)
-    end
-    send(json_str, function(id, err_str)
-        if id and M.config.debug then
-            log_print("Message is recorded as " .. id)
-        end
-
-        callback(id, err_str)
-    end)
-    return true, nil
+--- Test hook: applies rate limit headers as if they came from a server response.
+-- @tparam number|nil status HTTP status
+-- @tparam table|nil headers Response headers
+-- @treturn number Seconds error events must wait, 0 when not limited
+function M._parse_rate_limit_headers(status, headers)
+    return apply_rate_limit_headers(status, headers)
 end
 
 return M
