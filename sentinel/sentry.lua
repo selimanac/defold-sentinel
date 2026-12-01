@@ -89,10 +89,10 @@ do
     }
 end
 -- Counter and per-process salt that keep event ids unique without touching the game's math.randomseed.
-local event_id_counter               = 0
-local EVENT_ID_SALT                  = tostring({}) .. tostring(os.time()) .. tostring(os.clock()) .. tostring(socket.gettime())
+local event_id_counter = 0
+local EVENT_ID_SALT    = tostring({}) .. tostring(os.time()) .. tostring(os.clock()) .. tostring(socket.gettime())
 
-local state = {
+local state            = {
     initialized             = false,
     previous_crash_checked  = false,
     previous_crash_found    = false,

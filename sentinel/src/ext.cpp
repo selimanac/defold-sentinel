@@ -274,9 +274,9 @@ static bool IsGLFamily(dmGraphics::AdapterFamily family)
 // OpenGL / OpenGL ES / WebGL strings
 // ---------------------------------------------------------------------------
 
-#define SENTINEL_GL_VENDOR                   0x1F00
-#define SENTINEL_GL_RENDERER                 0x1F01
-#define SENTINEL_GL_VERSION                  0x1F02
+#define SENTINEL_GL_VENDOR 0x1F00
+#define SENTINEL_GL_RENDERER 0x1F01
+#define SENTINEL_GL_VERSION 0x1F02
 #define SENTINEL_GL_SHADING_LANGUAGE_VERSION 0x8B8C
 
 // Copies a GL renderer string without NVIDIA's bus/CPU suffix, so
@@ -401,7 +401,7 @@ static bool CollectDlsymGLGpuInfo(lua_State* L, uint32_t* out_vendor_id)
 #define SENTINEL_VKAPI
 #endif
 
-typedef struct SentinelVkInstance_T*       SentinelVkInstance;
+typedef struct SentinelVkInstance_T* SentinelVkInstance;
 typedef struct SentinelVkPhysicalDevice_T* SentinelVkPhysicalDevice;
 typedef void(SENTINEL_VKAPI* SentinelVkVoidFunction)(void);
 typedef SentinelVkVoidFunction(SENTINEL_VKAPI* SentinelVkGetInstanceProcAddrFn)(SentinelVkInstance instance, const char* name);
@@ -410,35 +410,35 @@ typedef void(SENTINEL_VKAPI* SentinelVkDestroyInstanceFn)(SentinelVkInstance ins
 typedef int32_t(SENTINEL_VKAPI* SentinelVkEnumeratePhysicalDevicesFn)(SentinelVkInstance instance, uint32_t* count, SentinelVkPhysicalDevice* devices);
 typedef void(SENTINEL_VKAPI* SentinelVkGetPhysicalDevicePropertiesFn)(SentinelVkPhysicalDevice device, void* properties);
 
-#define SENTINEL_VK_STRUCTURE_TYPE_APPLICATION_INFO     0
+#define SENTINEL_VK_STRUCTURE_TYPE_APPLICATION_INFO 0
 #define SENTINEL_VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO 1
-#define SENTINEL_VK_SUCCESS                             0
-#define SENTINEL_VK_INCOMPLETE                          5
-#define SENTINEL_VK_API_VERSION_1_0                     (1u << 22)
-#define SENTINEL_VK_PHYSICAL_DEVICE_TYPE_CPU            4
-#define SENTINEL_VK_MAX_PHYSICAL_DEVICES                16
+#define SENTINEL_VK_SUCCESS 0
+#define SENTINEL_VK_INCOMPLETE 5
+#define SENTINEL_VK_API_VERSION_1_0 (1u << 22)
+#define SENTINEL_VK_PHYSICAL_DEVICE_TYPE_CPU 4
+#define SENTINEL_VK_MAX_PHYSICAL_DEVICES 16
 
 struct SentinelVkApplicationInfo
 {
-    int32_t     sType;
+    int32_t sType;
     const void* pNext;
     const char* pApplicationName;
-    uint32_t    applicationVersion;
+    uint32_t applicationVersion;
     const char* pEngineName;
-    uint32_t    engineVersion;
-    uint32_t    apiVersion;
+    uint32_t engineVersion;
+    uint32_t apiVersion;
 };
 
 struct SentinelVkInstanceCreateInfo
 {
-    int32_t                          sType;
-    const void*                      pNext;
-    uint32_t                         flags;
+    int32_t sType;
+    const void* pNext;
+    uint32_t flags;
     const SentinelVkApplicationInfo* pApplicationInfo;
-    uint32_t                         enabledLayerCount;
-    const char* const*               ppEnabledLayerNames;
-    uint32_t                         enabledExtensionCount;
-    const char* const*               ppEnabledExtensionNames;
+    uint32_t enabledLayerCount;
+    const char* const* ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char* const* ppEnabledExtensionNames;
 };
 
 // Leading fields of VkPhysicalDeviceProperties. The trailing buffer is larger
@@ -450,14 +450,14 @@ struct SentinelVkPhysicalDeviceProperties
     uint32_t driverVersion;
     uint32_t vendorID;
     uint32_t deviceID;
-    int32_t  deviceType;
-    char     deviceName[256];
+    int32_t deviceType;
+    char deviceName[256];
     uint64_t remainder[256];
 };
 
 struct SentinelVulkanDevice
 {
-    char     name[256];
+    char name[256];
     uint32_t vendor_id;
     uint32_t device_id;
     uint32_t api_version;
@@ -1587,13 +1587,13 @@ static bool CollectWebGpuInfo(lua_State* L)
         return false;
     }
 
-    char* cursor          = buffer;
-    const char* vendor    = NextLine(&cursor);
-    const char* renderer  = NextLine(&cursor);
-    const char* version   = NextLine(&cursor);
-    const char* glsl      = NextLine(&cursor);
-    uint32_t vendor_id    = 0;
-    bool has_values       = PushGLStrings(L, vendor, renderer, version, glsl, &vendor_id);
+    char* cursor         = buffer;
+    const char* vendor   = NextLine(&cursor);
+    const char* renderer = NextLine(&cursor);
+    const char* version  = NextLine(&cursor);
+    const char* glsl     = NextLine(&cursor);
+    uint32_t vendor_id   = 0;
+    bool has_values      = PushGLStrings(L, vendor, renderer, version, glsl, &vendor_id);
 
     // Browsers report themselves as the GL vendor ("Mozilla", "WebKit",
     // "Google Inc. (NVIDIA)"), so prefer the vendor named in the renderer.
@@ -1831,21 +1831,21 @@ static const uint32_t LOG_MESSAGE_SIZE = 256;
 
 struct LogEntry
 {
-    double   m_Timestamp;
+    double m_Timestamp;
     uint32_t m_Severity;
-    char     m_Domain[LOG_DOMAIN_SIZE];
-    char     m_Message[LOG_MESSAGE_SIZE];
+    char m_Domain[LOG_DOMAIN_SIZE];
+    char m_Message[LOG_MESSAGE_SIZE];
 };
 
 struct LogCapture
 {
-    LogEntry        m_Entries[LOG_CAPACITY];
+    LogEntry m_Entries[LOG_CAPACITY];
     dmMutex::HMutex m_Mutex;
-    uint32_t        m_Next;
-    uint32_t        m_Count;
-    LogSeverity     m_SavedLevel;
-    bool            m_Registered;
-    bool            m_LevelRaised;
+    uint32_t m_Next;
+    uint32_t m_Count;
+    LogSeverity m_SavedLevel;
+    bool m_Registered;
+    bool m_LevelRaised;
 };
 
 static LogCapture g_LogCapture;
@@ -1885,7 +1885,7 @@ static void OnLogLine(LogSeverity severity, const char* domain, const char* form
         domain = "";
     }
 
-    const char* message = SkipLogPrefix(formatted_string, domain);
+    const char* message  = SkipLogPrefix(formatted_string, domain);
     uint32_t message_len = (uint32_t)strlen(message);
     while (message_len > 0 && (message[message_len - 1] == '\n' || message[message_len - 1] == '\r'))
     {
@@ -1894,7 +1894,7 @@ static void OnLogLine(LogSeverity severity, const char* domain, const char* form
     double timestamp = (double)dmTime::GetTime() / 1000000.0;
 
     dmMutex::Lock(g_LogCapture.m_Mutex);
-    LogEntry* entry = &g_LogCapture.m_Entries[g_LogCapture.m_Next];
+    LogEntry* entry    = &g_LogCapture.m_Entries[g_LogCapture.m_Next];
     entry->m_Timestamp = timestamp;
     entry->m_Severity  = (uint32_t)severity;
     CopyTruncated(entry->m_Domain, LOG_DOMAIN_SIZE, domain, (uint32_t)strlen(domain));
@@ -1971,10 +1971,14 @@ static const char* LogSeverityName(uint32_t severity)
 {
     switch (severity)
     {
-        case LOG_SEVERITY_WARNING: return "warning";
-        case LOG_SEVERITY_ERROR:   return "error";
-        case LOG_SEVERITY_FATAL:   return "fatal";
-        default:                   return "info";
+        case LOG_SEVERITY_WARNING:
+            return "warning";
+        case LOG_SEVERITY_ERROR:
+            return "error";
+        case LOG_SEVERITY_FATAL:
+            return "fatal";
+        default:
+            return "info";
     }
 }
 
