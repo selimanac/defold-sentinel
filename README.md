@@ -1,4 +1,4 @@
-[![Sentinel Cover](cover.jpg)](https://github.com/indiesoftby/defold-sentinel)
+[![Sentinel Cover](/.github/cover.jpg?raw=true)](https://github.com/indiesoftby/defold-sentinel)
 
 # Sentinel: Sentry.io SDK for Defold
 
@@ -125,7 +125,7 @@ sentry.capture_message(
     })
 ```
 
-![Example Sentry Issue](example_sentry_issue.png)
+![Example Sentry Issue](/.github/example_sentry_issue.png?raw=true)
 
 ### Engine Log Breadcrumbs
 
