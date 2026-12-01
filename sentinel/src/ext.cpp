@@ -2,7 +2,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 
-#define LIB_NAME "Sentinel"
 #define MODULE_NAME "sentinel_native"
 
 #include <dmsdk/sdk.h>
@@ -2037,20 +2036,20 @@ static void LuaInit(lua_State* L)
     assert(top == lua_gettop(L));
 }
 
-static dmExtension::Result AppInitializeSentinel(dmExtension::AppParams* params)
+static ExtensionResult AppInitializeSentinel(ExtensionAppParams* params)
 {
     memset(&g_LogCapture, 0, sizeof(g_LogCapture));
     g_LogCapture.m_Mutex = dmMutex::New();
-    return dmExtension::RESULT_OK;
+    return EXTENSION_RESULT_OK;
 }
 
-static dmExtension::Result InitializeSentinel(dmExtension::Params* params)
+static ExtensionResult InitializeSentinel(ExtensionParams* params)
 {
     LuaInit(params->m_L);
-    return dmExtension::RESULT_OK;
+    return EXTENSION_RESULT_OK;
 }
 
-static dmExtension::Result AppFinalizeSentinel(dmExtension::AppParams* params)
+static ExtensionResult AppFinalizeSentinel(ExtensionAppParams* params)
 {
     // Unregistering waits for a listener call in progress, so the mutex can go after it.
     StopLogCaptureInternal();
@@ -2059,15 +2058,25 @@ static dmExtension::Result AppFinalizeSentinel(dmExtension::AppParams* params)
         dmMutex::Delete(g_LogCapture.m_Mutex);
         g_LogCapture.m_Mutex = 0;
     }
-    return dmExtension::RESULT_OK;
+    return EXTENSION_RESULT_OK;
 }
 
-static dmExtension::Result FinalizeSentinel(dmExtension::Params* params)
+static ExtensionResult FinalizeSentinel(ExtensionParams* params)
 {
     // Registry refs belong to this Lua state; a reboot creates a new one.
     ReleaseCachedTable(params->m_L, &g_GpuInfoRef);
     ReleaseCachedTable(params->m_L, &g_DeviceInfoRef);
-    return dmExtension::RESULT_OK;
+    return EXTENSION_RESULT_OK;
 }
 
-DM_DECLARE_EXTENSION(Sentinel, LIB_NAME, AppInitializeSentinel, AppFinalizeSentinel, InitializeSentinel, NULL, NULL, FinalizeSentinel)
+static ExtensionResult RegisterSentinel(HExtension extension)
+{
+    ExtensionSetAppInitializeFn(extension, AppInitializeSentinel);
+    ExtensionSetAppFinalizeFn(extension, AppFinalizeSentinel);
+    ExtensionSetInitializeFn(extension, InitializeSentinel);
+    ExtensionSetFinalizeFn(extension, FinalizeSentinel);
+    return EXTENSION_RESULT_OK;
+}
+
+// The symbol name, "Sentinel", is also the extension name.
+DM_DECLARE_EXTENSION(Sentinel, RegisterSentinel, 0)
