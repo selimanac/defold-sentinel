@@ -97,6 +97,7 @@ local state = {
     previous_crash_checked  = false,
     previous_crash_found    = false,
     previous_crash_reported = false,
+    previous_crash_skipped  = false,
     last_status             = "Not initialized",
     last_status_success     = false,
     last_event_id           = nil,
@@ -190,6 +191,13 @@ local function get_crash_user_field_max()
     end
 
     return DEFAULT_CRASH_USER_FIELD_MAX
+end
+
+--- The crash user field Sentinel reserves for `crash_app_id`: the last one.
+-- Defold games can share one crash dump file per user (on Windows
+-- `%APPDATA%\Defold\_crash`), so each dump is marked with the app that wrote it.
+local function get_crash_app_id_field()
+    return get_crash_user_field_max() - 1
 end
 
 local function make_default_release()
@@ -1960,6 +1968,10 @@ function M.set_crash_user_field(index, value)
         return false, "crash user field index is invalid"
     end
 
+    if resolved_index == get_crash_app_id_field() then
+        return false, "crash user field " .. resolved_index .. " is reserved for crash_app_id"
+    end
+
     if type(crash) ~= "table" or type(crash.set_user_field) ~= "function" then
         return false, "crash.set_user_field unavailable"
     end
@@ -2028,6 +2040,23 @@ function M.report_previous_crash(event_overrides)
     end
 
     state.previous_crash_found = true
+
+    -- A dump marked by another app belongs to another Defold game that shares the
+    -- dump file, so it is not reported. The engine already deleted the file when
+    -- loading it, so that game won't see it either.
+    -- Unmarked dumps (a crash before `sentry.init()`, or an older Sentinel) are reported.
+    local dump_app_id = safe_call(crash.get_user_field, handle, get_crash_app_id_field())
+    if type(dump_app_id) == "string" and dump_app_id ~= "" and M.config.crash_app_id ~= ""
+        and dump_app_id ~= M.config.crash_app_id then
+        safe_call(crash.release, handle)
+        state.previous_crash_skipped = true
+        local message = "Previous native crash belongs to another app (" .. dump_app_id .. "), skipped"
+        set_status(message, true)
+        if M.config.debug then
+            log_print(message)
+        end
+        return false, "previous native crash belongs to another app"
+    end
 
     local report = build_crash_report(handle)
 
@@ -2104,6 +2133,7 @@ end
 -- @tparam[opt=30] number config.max_cached_events Maximum number of cached events; the oldest are dropped first
 -- @tparam[opt=2592000] number config.offline_cache_max_age Cached events older than this many seconds are dropped
 -- @tparam[opt] string config.offline_cache_id Save-file folder for the cache (sys.get_save_file). Defaults to project.title. Only ASCII letters, digits, "_" and "-" are kept
+-- @tparam[opt] string config.crash_app_id Marks this app's native crash dumps (in the last crash user field) so dumps of other Defold games are not reported. Defaults to project.title
 -- @tparam[opt=8192] number config.crash_extra_text_limit Text limit for encoded native crash fields
 -- @tparam[opt] table config.crash_user_field_names Optional name-to-index mapping for crash user fields
 -- @tparam[opt] table config.previous_crash_event Optional event overrides for previous native crash reports
@@ -2179,6 +2209,10 @@ function M.init(config)
     if type(M.config.offline_cache_id) ~= "string" or M.config.offline_cache_id == "" then
         M.config.offline_cache_id = make_default_cache_id()
     end
+    if type(M.config.crash_app_id) ~= "string" or M.config.crash_app_id == "" then
+        M.config.crash_app_id = sys.get_config_string("project.title", "")
+    end
+    M.config.crash_app_id = trim_text(M.config.crash_app_id, get_crash_user_field_size()) or ""
     assert(M.config.before_send == nil or type(M.config.before_send) == "function", "`config.before_send` should be a function.")
     if type(M.config.release) ~= "string" or M.config.release == "" then
         M.config.release = make_default_release()
@@ -2222,6 +2256,11 @@ function M.init(config)
 
     state.initialized = true
     set_status("Sentry initialized", true)
+
+    -- Mark this session's crash dump with the app, see `get_crash_app_id_field`.
+    if M.config.crash_app_id ~= "" and type(crash) == "table" and type(crash.set_user_field) == "function" then
+        safe_call(crash.set_user_field, get_crash_app_id_field(), M.config.crash_app_id)
+    end
 
     if M.config.load_previous_crash then
         M.report_previous_crash()

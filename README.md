@@ -32,7 +32,8 @@ Sentinel 1.4 follows the current [Sentry event protocol](https://develop.sentry.
 - **IP address.** With `infer_ip = true` (the default), events ask the server to record the sender's IP as `user.ip_address`. Set `infer_ip = false` to keep IP addresses out of events.
 - **Event platform** is `"other"` instead of `"javascript"`, and events include an `sdk` block.
 - **Offline caching.** Events that can't be sent (no connection, server error, 429) are saved to disk and resent later, in the same session or after a restart. A previous native crash is no longer lost when the app starts offline. See [Offline Caching](#offline-caching).
-- **New options:** `before_send`, `sample_rate`, `dedupe`, `max_breadcrumbs`, `max_events_per_period`, `throttle_period`, `transport`, `infer_ip`, `offline_cache`, `max_cached_events`, `offline_cache_max_age`, `offline_cache_id`, `log_breadcrumbs`. New functions: `sentry.set_user()`, `sentry.flush()`, `sentry.pause_resend()`.
+- **New options:** `before_send`, `sample_rate`, `dedupe`, `max_breadcrumbs`, `max_events_per_period`, `throttle_period`, `transport`, `infer_ip`, `offline_cache`, `max_cached_events`, `offline_cache_max_age`, `offline_cache_id`, `log_breadcrumbs`, `crash_app_id`. New functions: `sentry.set_user()`, `sentry.flush()`, `sentry.pause_resend()`.
+- **Previous native crashes of other Defold games are not reported.** Dumps are marked with `crash_app_id`, which reserves the last crash user field. See [Previous Native Crash Reporting](#previous-native-crash-reporting).
 - **HTML5 requests are no longer compressed** by default, because GlitchTip's CORS rules block the `Content-Encoding` header. See `compress_requests`.
 - **Breadcrumbs.** Up to 100 are kept (was 10). `add_breadcrumb` copies your table instead of storing it, and keeps a `timestamp` you set.
 - Tag keys and values are cut to 200 characters and kept on one line. Messages are cut to 8192 characters. `extra` values such as functions or vectors are sent as strings instead of breaking the JSON encoder.
@@ -166,6 +167,7 @@ end
     previous_crash_checked = true,
     previous_crash_found = false,
     previous_crash_reported = false,
+    previous_crash_skipped = false, -- the dump belonged to another Defold game
     last_status = "Sentry initialized",
     last_status_success = true,
     last_event_id = "event-id",
@@ -181,6 +183,8 @@ sentry.set_crash_user_field(0, "my-game@1.0.0")
 sentry.set_crash_user_field(1, "production")
 sentry.set_crash_user_field(4, "entered_boss_room")
 ```
+
+The last field (`crash.USERFIELD_MAX - 1`, index 31 by default) is reserved for `crash_app_id`; writing to it returns `false`.
 
 After `sentry.init()`, you can also configure names for those fields:
 
@@ -252,7 +256,10 @@ Previous Defold native crash reports are sent as fatal exception events with:
 - module-relative frame keys generated from `crash.get_modules()`, such as `ntdll.dll+0x9c6a1`: the module's file name without its install path
 - a native crash fingerprint based on the signal and top native frames, without the release or the install path, so a crash stays one issue across releases and install folders. The game's own executable is called `app` in it, because the engine shortens long module paths (to 63 characters on Windows), which can cut the executable's name.
 - always sent: `sample_rate` and `dedupe` don't apply to it
+- only when the dump is this game's (see below)
 - extras for `signum`, `extra_data`, `backtrace_json`, `backtrace_count`, `modules_json`, `module_count`, `sys_fields_json`, and `user_fields_json`
+
+Defold games can share one crash dump file per user (on Windows `%APPDATA%\Defold\_crash`, whatever the project title), so a game could pick up another Defold game's crash. Sentinel marks each session's dump with `crash_app_id` (default: `project.title`) in the last crash user field. A dump marked by another app is not reported, and `get_state().previous_crash_skipped` is `true`. The engine deletes the dump when it is loaded, so the other game won't report that crash either. An unmarked dump (a crash before `sentry.init()`, or from an older Sentinel or a game without it) is reported, since there's no way to tell whose it is.
 
 This improves grouping for previous Defold native crash reports. It is not full native symbolication: addresses stored only in extras are not enough for dSYM/PDB symbolication, and Defold's Lua `crash` API does not provide complete Sentry debug-image metadata here.
 
@@ -321,6 +328,7 @@ Sentinel does not add CPU/RAM tags. Set `collect_device_info = false` to disable
     max_cached_events = 30,
     offline_cache_max_age = 2592000, -- 30 days, in seconds
     offline_cache_id = "project-title", -- sys.get_save_file() folder; only ASCII letters, digits, "_" and "-" are kept
+    crash_app_id = "project-title", -- marks this game's native crash dumps; dumps of other Defold games are not reported
     collect_gpu_info = true,
     gpu_extensions_limit = 128,
     collect_device_info = true,
