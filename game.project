@@ -9,8 +9,8 @@ height = 640
 shared_state = 1
 
 [project]
-title = sentinel_example
-version = 1.0.0
+title = Defold Sentinel
+version = 1.4.0
 
 [library]
 include_dirs = sentinel
@@ -32,8 +32,10 @@ sentry_collect_gpu_info = 1
 sentry_gpu_extensions_limit = 128
 sentry_collect_device_info = 1
 
+
 [input]
 game_binding = /builtins/input/all.input_bindingc
 
 [native_extension]
 app_manifest = /gpu.appmanifest
+

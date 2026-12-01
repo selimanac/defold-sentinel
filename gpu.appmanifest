@@ -37,21 +37,21 @@ platforms:
       libs: [physics_3d, gamesys_rig_null, gamesys_model_null, rig_null]
   arm64-osx:
     context:
-      excludeLibs: [gamesys_rig, rig, record, graphics, graphics_vulkan, platform_vulkan, MoltenVK, record_script, record_service, physics, box2d_defold, script_box2d_defold, gamesys_model]
-      excludeSymbols: [GraphicsAdapterOpenGL, GraphicsAdapterVulkan, ScriptRecord, EngineRecord, ScriptBox2DExt, ScriptModelExt]
-      symbols: [GraphicsAdapterMetal]
-      libs: [gamesys_rig_null, rig_null, graphics_metal, physics_3d, gamesys_model_null]
-      engineLibs: [platform]
-      frameworks: [Metal, IOSurface, QuartzCore]
+      excludeLibs: [gamesys_rig, rig, record, record_script, record_service, physics, box2d_defold, script_box2d_defold, gamesys_model]
+      excludeSymbols: [ScriptRecord, EngineRecord, ScriptBox2DExt, ScriptModelExt]
+      symbols: []
+      libs: [gamesys_rig_null, rig_null, physics_3d, gamesys_model_null]
+      engineLibs: []
+      frameworks: []
       linkFlags: []
   x86_64-osx:
     context:
-      excludeLibs: [gamesys_rig, rig, record, graphics, graphics_vulkan, platform_vulkan, MoltenVK, record_script, record_service, physics, box2d_defold, script_box2d_defold, gamesys_model]
-      excludeSymbols: [GraphicsAdapterOpenGL, GraphicsAdapterVulkan, ScriptRecord, EngineRecord, ScriptBox2DExt, ScriptModelExt]
-      symbols: [GraphicsAdapterMetal]
-      libs: [gamesys_rig_null, rig_null, graphics_metal, physics_3d, gamesys_model_null]
-      engineLibs: [platform]
-      frameworks: [Metal, IOSurface, QuartzCore]
+      excludeLibs: [gamesys_rig, rig, record, record_script, record_service, physics, box2d_defold, script_box2d_defold, gamesys_model]
+      excludeSymbols: [ScriptRecord, EngineRecord, ScriptBox2DExt, ScriptModelExt]
+      symbols: []
+      libs: [gamesys_rig_null, rig_null, physics_3d, gamesys_model_null]
+      engineLibs: []
+      frameworks: []
       linkFlags: []
   x86_64-linux:
     context:
@@ -73,10 +73,10 @@ platforms:
       excludeDynamicLibs: [vulkan, X11-xcb]
   x86_64-win32:
     context:
-      excludeLibs: [gamesys_rig, rig, record, platform, graphics, graphics_dx12, record_script, record_service, physics, libbox2d_defold, script_box2d_defold, gamesys_model]
-      excludeSymbols: [GraphicsAdapterOpenGL, GraphicsAdapterDX12, ScriptRecord, EngineRecord, ScriptBox2DExt, ScriptModelExt]
-      symbols: [GraphicsAdapterVulkan]
-      libs: [gamesys_rig_null, rig_null, platform_vulkan, graphics_vulkan, vulkan-1, physics_3d, gamesys_model_null]
+      excludeLibs: [gamesys_rig, rig, record, record_script, record_service, physics, libbox2d_defold, script_box2d_defold, gamesys_model]
+      excludeSymbols: [ScriptRecord, EngineRecord, ScriptBox2DExt, ScriptModelExt]
+      symbols: []
+      libs: [gamesys_rig_null, rig_null, physics_3d, gamesys_model_null]
       linkFlags: []
   wasm-web:
     context:
