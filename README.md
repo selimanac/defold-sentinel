@@ -249,8 +249,8 @@ Previous Defold native crash reports are sent as fatal exception events with:
 - tag `platform = sys.get_sys_info().system_name`
 - the same cached device and GPU context used by normal Lua events
 - native stack frames generated from `crash.get_backtrace()`
-- module-relative frame keys generated from `crash.get_modules()`
-- a native crash fingerprint based on the signal and top native frames (no release, so a crash stays one issue across releases)
+- module-relative frame keys generated from `crash.get_modules()`, such as `ntdll.dll+0x9c6a1`: the module's file name without its install path
+- a native crash fingerprint based on the signal and top native frames, without the release or the install path, so a crash stays one issue across releases and install folders. The game's own executable is called `app` in it, because the engine shortens long module paths (to 63 characters on Windows), which can cut the executable's name.
 - always sent: `sample_rate` and `dedupe` don't apply to it
 - extras for `signum`, `extra_data`, `backtrace_json`, `backtrace_count`, `modules_json`, `module_count`, `sys_fields_json`, and `user_fields_json`
 
@@ -271,7 +271,7 @@ Whenever `get_gpu_info()` returns a table, `name` and `renderer` are non-empty s
 
 The active graphics backend is queried first, then missing fields are filled from the OS. No GL or Vulkan library is linked: GL and Vulkan entry points are resolved at runtime from what the engine already loaded.
 
-- **Windows**: OpenGL strings or a Vulkan physical-device query, depending on the backend. Then the DXGI adapter matching that GPU (by vendor/device ID) fills IDs, dedicated `memory_size` and the user-mode `driver_version`. DirectX uses the default DXGI adapter.
+- **Windows**: OpenGL strings or a Vulkan physical-device query, depending on the backend. Then the DXGI adapter matching that GPU (by vendor/device ID) fills IDs, dedicated `memory_size` and `driver_version` for every backend, so all three report the same version: NVIDIA's release number (e.g. `"582.78"`, from Windows' `32.0.15.8278`), the Windows driver version for other vendors (e.g. Intel `"31.0.101.2115"`). With OpenGL, `name` drops NVIDIA's `/PCIe/SSE2` suffix and `vendor_name` is the short vendor name (`"NVIDIA"`, not `"NVIDIA Corporation"`); `renderer` keeps the raw GL string. DirectX uses the default DXGI adapter and reports its highest Direct3D feature level (e.g. `"12_1"`) as `version`.
 - **macOS / iOS**: OpenGL (ES) strings, or the Metal default device for Metal and Vulkan (MoltenVK).
 - **Linux**: OpenGL strings or a Vulkan physical-device query (name, IDs, API and driver version). Missing fields come from `/sys/class/drm`: PCI IDs, kernel `driver`, `/sys/module/<driver>/version` and, as a last resort, a name from `pci.ids`. On multi-GPU systems, the DRM card matching the active adapter is preferred, then the `boot_vga` card.
 - **Android**: OpenGL ES strings or a Vulkan physical-device query.
@@ -320,7 +320,7 @@ Sentinel does not add CPU/RAM tags. Set `collect_device_info = false` to disable
     offline_cache = true,        -- save events and resend them when sending fails
     max_cached_events = 30,
     offline_cache_max_age = 2592000, -- 30 days, in seconds
-    offline_cache_id = "project-title", -- sys.get_save_file() folder
+    offline_cache_id = "project-title", -- sys.get_save_file() folder; only ASCII letters, digits, "_" and "-" are kept
     collect_gpu_info = true,
     gpu_extensions_limit = 128,
     collect_device_info = true,
@@ -473,6 +473,14 @@ It reads the `sentinel.*` keys from `game.project`, initializes `sentinel.sentry
 | `R` | manually report the previous crash dump |
 | `S` | print `sentry.get_state()` |
 | touch/click | send a test message |
+
+For runs without a keyboard, `sentinel.autotest` lists steps that run one second apart: `message`, `error`, `warn` (makes the engine log an error, for log breadcrumbs), `crashdump`, `report`, `state`, `gpu`, `flush`, `pause`, `unpause`, `wait:N` and `quit`. Pass it and any other key on the command line, so `game.project` stays unchanged. This works with debug and release builds:
+
+```sh
+dmengine.exe build/default/game.projectc --config=sentinel.sentry_dsn=https://key@offline.invalid/1 --config=sentinel.autotest=message,error,wait:3,state,quit
+```
+
+Two optional keys are passed to `sentry.init()`: `sentinel.sentry_log_breadcrumbs` and `sentinel.sentry_offline_cache_id`.
 
 Before releasing the example or using the library in a real game, replace test DSNs and either remove this script or point the collection back to your production script.
 

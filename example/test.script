@@ -12,7 +12,10 @@ local CONFIG = {
 	LOAD_PREVIOUS_CRASH = "sentinel.sentry_load_previous_crash",
 	COLLECT_GPU_INFO = "sentinel.sentry_collect_gpu_info",
 	GPU_EXTENSIONS_LIMIT = "sentinel.sentry_gpu_extensions_limit",
-	COLLECT_DEVICE_INFO = "sentinel.sentry_collect_device_info"
+	COLLECT_DEVICE_INFO = "sentinel.sentry_collect_device_info",
+	OFFLINE_CACHE_ID = "sentinel.sentry_offline_cache_id",
+	LOG_BREADCRUMBS = "sentinel.sentry_log_breadcrumbs",
+	AUTOTEST = "sentinel.autotest"
 }
 
 local DEFAULT_ENVIRONMENT = "sandbox"
@@ -122,7 +125,7 @@ local function init_sentry()
 		return false
 	end
 
-	print("SENTRY TEST CONFIG: using " .. CONFIG.DSN)
+	print("SENTRY TEST CONFIG: using " .. CONFIG.DSN .. " (host " .. tostring(string.match(dsn, "@([^/]+)")) .. ")")
 
 	local configured_release = sys.get_config_string(CONFIG.RELEASE, "")
 	local build_id           = get_build_id()
@@ -138,6 +141,7 @@ local function init_sentry()
 		collect_gpu_info       = sys.get_config_boolean(CONFIG.COLLECT_GPU_INFO, true),
 		gpu_extensions_limit   = sys.get_config_number(CONFIG.GPU_EXTENSIONS_LIMIT, 128),
 		collect_device_info    = sys.get_config_boolean(CONFIG.COLLECT_DEVICE_INFO, true),
+		log_breadcrumbs        = sys.get_config_boolean(CONFIG.LOG_BREADCRUMBS, false),
 		environment            = environment,
 		crash_user_field_names = {
 			release     = 0,
@@ -164,6 +168,10 @@ local function init_sentry()
 	end
 	if configured_release ~= "" then
 		config.release = configured_release
+	end
+	local offline_cache_id = sys.get_config_string(CONFIG.OFFLINE_CACHE_ID, "")
+	if offline_cache_id ~= "" then
+		config.offline_cache_id = offline_cache_id
 	end
 
 	local ok, err = pcall(sentry.init, config)
@@ -288,11 +296,79 @@ local function test_gpu_info()
 	print("GPU: " .. gpu_info.name)
 	print("GPU vendor: " .. tostring(gpu_info.vendor_name) .. " (" .. tostring(gpu_info.vendor_id) .. ")")
 	print("GPU device id: " .. tostring(gpu_info.device_id))
-	print("GPU API: " .. tostring(gpu_info.api_type) .. " " .. tostring(gpu_info.version))
-	print("GPU driver: " .. tostring(gpu_info.driver) .. " " .. tostring(gpu_info.driver_version))
+	-- Joins the fields that are present: `driver` is Linux-only, and `version`
+	-- depends on the backend.
+	local function join(...)
+		local parts = {}
+		for i = 1, select("#", ...) do
+			local value = select(i, ...)
+			if value ~= nil then
+				parts[#parts + 1] = tostring(value)
+			end
+		end
+		return #parts > 0 and table.concat(parts, " ") or "n/a"
+	end
+	print("GPU API: " .. join(gpu_info.api_type, gpu_info.version))
+	print("GPU driver: " .. join(gpu_info.driver, gpu_info.driver_version))
 
 	set_status("GPU info OK: " .. gpu_info.name)
 	return true
+end
+
+-- Autotest: runs `sentinel.autotest` steps one after another, 1 second apart,
+-- so tests can run without a keyboard. Pass it on the command line, e.g.
+-- dmengine.exe build/default/game.projectc --config=sentinel.autotest=message,error,wait:5,quit
+local AUTOTEST_STEPS = {
+	message   = function() capture_test_message() end,
+	error     = function() trigger_test_lua_error() end,
+	crashdump = function() write_test_crash_dump() end,
+	report    = function() report_previous_crash() end,
+	state     = function() print_sentry_state() end,
+	gpu       = function() test_gpu_info() end,
+	-- The engine logs an error when the message can't be delivered, which
+	-- shows up as a log breadcrumb when `sentry_log_breadcrumbs` is on.
+	warn      = function() msg.post("#sentinel_missing_component", "autotest_ping") end,
+	flush     = function() sentry.flush() end,
+	pause     = function() sentry.pause_resend(true) end,
+	unpause   = function() sentry.pause_resend(false) end,
+	quit      = function() sys.exit(0) end
+}
+
+local function run_autotest(steps, index)
+	local step = steps[index]
+	if not step then
+		return
+	end
+
+	local name, arg = string.match(step, "^%s*([%w_]+):?([%d%.]*)%s*$")
+	local delay     = 1
+	print("SENTRY AUTOTEST: " .. step)
+	if name == "wait" then
+		delay = tonumber(arg) or 1
+	elseif name and AUTOTEST_STEPS[name] then
+		AUTOTEST_STEPS[name]()
+	else
+		print("SENTRY AUTOTEST: unknown step " .. step)
+	end
+
+	timer.delay(delay, false, function()
+		run_autotest(steps, index + 1)
+	end)
+end
+
+local function start_autotest()
+	local spec = sys.get_config_string(CONFIG.AUTOTEST, "")
+	if spec == "" then
+		return
+	end
+
+	local steps = {}
+	for step in string.gmatch(spec, "[^,]+") do
+		steps[#steps + 1] = step
+	end
+	timer.delay(1, false, function()
+		run_autotest(steps, 1)
+	end)
 end
 
 local function show_controls()
@@ -315,6 +391,8 @@ function init(self)
 	if type(native_module) == "table" and type(native_module.get_device_info) == "function" then
 		pprint(native_module.get_device_info())
 	end
+
+	start_autotest()
 end
 
 function final(self)

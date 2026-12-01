@@ -22,6 +22,7 @@
 #include <windows.h>
 #include <GL/gl.h>
 #include <dxgi.h>
+#include <d3d12.h>
 #elif defined(DM_PLATFORM_LINUX) || defined(DM_PLATFORM_ANDROID)
 #include <dirent.h>
 #include <dlfcn.h>
@@ -279,21 +280,53 @@ static bool IsGLFamily(dmGraphics::AdapterFamily family)
 #define SENTINEL_GL_VERSION                  0x1F02
 #define SENTINEL_GL_SHADING_LANGUAGE_VERSION 0x8B8C
 
+// Copies a GL renderer string without NVIDIA's bus/CPU suffix, so
+// "NVIDIA GeForce GTX 960/PCIe/SSE2" becomes "NVIDIA GeForce GTX 960", the
+// name DXGI and Vulkan report for the same GPU.
+static void StripGLRendererSuffix(const char* renderer, char* buffer, size_t buffer_size)
+{
+    snprintf(buffer, buffer_size, "%s", renderer ? renderer : "");
+
+    static const char* suffixes[] = { "/PCIe", "/PCI", "/AGP", "/SSE" };
+    char* cut                     = 0;
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i)
+    {
+        char* found = strstr(buffer, suffixes[i]);
+        if (found && found != buffer && (!cut || found < cut))
+        {
+            cut = found;
+        }
+    }
+    if (cut)
+    {
+        *cut = '\0';
+    }
+}
+
 static bool PushGLStrings(lua_State* L, const char* vendor, const char* renderer, const char* version, const char* shading_language_version, uint32_t* out_vendor_id)
 {
-    PushStringField(L, "name", renderer);
+    uint32_t vendor_id = InferVendorIdFromString(renderer);
+    if (vendor_id == 0)
+    {
+        vendor_id = InferVendorIdFromString(vendor);
+    }
+
+    // `renderer` keeps the raw GL string; `name` and `vendor_name` match what
+    // the other backends report for the same GPU ("NVIDIA", not
+    // "NVIDIA Corporation"), so Sentry groups them together.
+    char name[256];
+    StripGLRendererSuffix(renderer, name, sizeof(name));
+    const char* vendor_name = VendorIdToName(vendor_id);
+
+    PushStringField(L, "name", name);
     PushStringField(L, "renderer", renderer);
     PushStringField(L, "version", version);
-    PushStringField(L, "vendor_name", vendor);
+    PushStringField(L, "vendor_name", vendor_name ? vendor_name : vendor);
     PushStringField(L, "graphics_shader_level", shading_language_version);
 
     if (out_vendor_id)
     {
-        *out_vendor_id = InferVendorIdFromString(renderer);
-        if (*out_vendor_id == 0)
-        {
-            *out_vendor_id = InferVendorIdFromString(vendor);
-        }
+        *out_vendor_id = vendor_id;
     }
 
     return (renderer && renderer[0]) || (version && version[0]) || (vendor && vendor[0]) || (shading_language_version && shading_language_version[0]);
@@ -552,18 +585,22 @@ static bool QueryVulkanDevice(SentinelVulkanDevice* out)
 
 static bool FormatVulkanDriverVersion(uint32_t vendor_id, uint32_t version, char* buffer, size_t buffer_size)
 {
+#if defined(DM_PLATFORM_WINDOWS)
+    // DXGI reports the driver version for every backend on Windows (see
+    // FormatWindowsDriverVersion), so all backends agree.
+    (void)vendor_id;
+    (void)version;
+    (void)buffer;
+    (void)buffer_size;
+    return false;
+#else
     if (vendor_id == 0x10DE)
     {
-        // NVIDIA packs the driver version as 10.8.8.6 bits.
+        // NVIDIA packs the driver version as 10.8.8.6 bits, e.g. "550.54.14".
         snprintf(buffer, buffer_size, "%u.%u.%02u", (version >> 22) & 0x3FF, (version >> 14) & 0xFF, (version >> 6) & 0xFF);
         return true;
     }
 
-#if defined(DM_PLATFORM_WINDOWS)
-    // On Windows, only NVIDIA's packing matches the version users know. DXGI
-    // reports the real driver version for the other vendors.
-    return false;
-#else
     snprintf(buffer, buffer_size, "%u.%u.%u", (version >> 22) & 0x7F, (version >> 12) & 0x3FF, version & 0xFFF);
     return true;
 #endif
@@ -756,10 +793,83 @@ static int ScoreDxgiAdapter(const DXGI_ADAPTER_DESC1& desc, uint32_t want_vendor
     return score;
 }
 
+// Formats the user-mode driver version as users know it. NVIDIA's release
+// number is the last five digits of the Windows version, so
+// "32.0.15.8278" becomes "582.78". Other vendors publish the Windows version
+// itself, e.g. Intel "31.0.101.5186".
+static void FormatWindowsDriverVersion(uint32_t vendor_id, LARGE_INTEGER umd_version, char* buffer, size_t buffer_size)
+{
+    unsigned a = HIWORD(umd_version.HighPart);
+    unsigned b = LOWORD(umd_version.HighPart);
+    unsigned c = HIWORD(umd_version.LowPart);
+    unsigned d = LOWORD(umd_version.LowPart);
+
+    if (vendor_id == 0x10DE)
+    {
+        unsigned release = (c % 10) * 10000 + d;
+        snprintf(buffer, buffer_size, "%u.%02u", release / 100, release % 100);
+        return;
+    }
+
+    snprintf(buffer, buffer_size, "%u.%u.%u.%u", a, b, c, d);
+}
+
+typedef HRESULT(WINAPI* SentinelD3D12CreateDeviceFn)(IUnknown* adapter, D3D_FEATURE_LEVEL minimum_level, REFIID riid, void** device);
+
+// Writes the highest Direct3D feature level of `adapter`, e.g. "12_1". Uses
+// the d3d12.dll the DX12 backend already loaded (nothing is linked or loaded
+// here). D3D12 devices are per-adapter singletons, so on the engine's adapter
+// this returns the engine's own device instead of creating a new one.
+static bool QueryD3D12FeatureLevel(IDXGIAdapter1* adapter, char* buffer, size_t buffer_size)
+{
+    HMODULE module                            = GetModuleHandleA("d3d12.dll");
+    SentinelD3D12CreateDeviceFn create_device = module ? (SentinelD3D12CreateDeviceFn)GetProcAddress(module, "D3D12CreateDevice") : 0;
+    if (!create_device)
+    {
+        return false;
+    }
+
+    ID3D12Device* device = 0;
+    if (FAILED(create_device(adapter, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&device)) || !device)
+    {
+        return false;
+    }
+
+    // Highest first. Runtimes that predate 12_2 reject the whole query when
+    // it lists a level they do not know, so retry without it.
+    static const D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_12_2,
+        D3D_FEATURE_LEVEL_12_1,
+        D3D_FEATURE_LEVEL_12_0,
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+    };
+    const UINT level_count = (UINT)(sizeof(levels) / sizeof(levels[0]));
+
+    bool found = false;
+    for (UINT first = 0; first < 2 && !found; ++first)
+    {
+        D3D12_FEATURE_DATA_FEATURE_LEVELS data;
+        memset(&data, 0, sizeof(data));
+        data.NumFeatureLevels        = level_count - first;
+        data.pFeatureLevelsRequested = levels + first;
+        if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS, &data, sizeof(data))))
+        {
+            unsigned level = (unsigned)data.MaxSupportedFeatureLevel;
+            snprintf(buffer, buffer_size, "%u_%u", (level >> 12) & 0xF, (level >> 8) & 0xF);
+            found = true;
+        }
+    }
+
+    device->Release();
+    return found;
+}
+
 // Fills fields the graphics API did not provide from the DXGI adapter that
 // matches the active one (by IDs, then vendor), else the first hardware
-// adapter (the system default, which D3D12 uses).
-static bool CollectWindowsDxgiGpuInfo(lua_State* L, uint32_t want_vendor_id, uint32_t want_device_id)
+// adapter (the system default, which D3D12 uses). With `query_d3d12`, also
+// reports that adapter's Direct3D feature level as `version`.
+static bool CollectWindowsDxgiGpuInfo(lua_State* L, uint32_t want_vendor_id, uint32_t want_device_id, bool query_d3d12)
 {
     IDXGIFactory1* factory = 0;
     HRESULT hr             = CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory);
@@ -832,15 +942,18 @@ static bool CollectWindowsDxgiGpuInfo(lua_State* L, uint32_t want_vendor_id, uin
         PushIntegerField(L, "memory_size", (lua_Integer)(best_desc.DedicatedVideoMemory / (1024ULL * 1024ULL)));
     }
 
-    // User-mode driver version, e.g. "31.0.101.5186".
     LARGE_INTEGER umd_version;
     if (SUCCEEDED(best_adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd_version)))
     {
         char driver_version[64];
-        snprintf(driver_version, sizeof(driver_version), "%u.%u.%u.%u",
-                 (unsigned)HIWORD(umd_version.HighPart), (unsigned)LOWORD(umd_version.HighPart),
-                 (unsigned)HIWORD(umd_version.LowPart), (unsigned)LOWORD(umd_version.LowPart));
+        FormatWindowsDriverVersion(best_desc.VendorId, umd_version, driver_version, sizeof(driver_version));
         PushStringFieldIfMissing(L, "driver_version", driver_version);
+    }
+
+    char feature_level[16];
+    if (query_d3d12 && !HasField(L, "version") && QueryD3D12FeatureLevel(best_adapter, feature_level, sizeof(feature_level)))
+    {
+        PushStringField(L, "version", feature_level);
     }
 
     best_adapter->Release();
@@ -1561,7 +1674,7 @@ static void CollectGpuInfo(lua_State* L)
 
     // 2. Fill whatever the API did not provide from the OS.
 #if defined(DM_PLATFORM_WINDOWS)
-    has_values = CollectWindowsDxgiGpuInfo(L, api_vendor_id, api_device_id) || has_values;
+    has_values = CollectWindowsDxgiGpuInfo(L, api_vendor_id, api_device_id, family == dmGraphics::ADAPTER_FAMILY_DIRECTX) || has_values;
 #elif defined(DM_PLATFORM_LINUX)
     has_values = CollectLinuxDrmGpuInfo(L, api_vendor_id, api_device_id) || has_values;
 #endif

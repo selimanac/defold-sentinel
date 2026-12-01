@@ -754,8 +754,18 @@ local function count_items(value)
     return #value
 end
 
+-- Addresses are 64-bit, but `tonumber(s, 16)` and `string.format("%x")` go
+-- through C `unsigned long`, which is 32-bit on Windows: 0x7ff624630000 would
+-- become 0xffffffff. Both helpers below split the value into 32-bit halves.
+-- 48-bit user-space addresses fit exactly in a Lua number.
+local UINT32 = 4294967296
+
 local function normalize_hex_address(value)
     if type(value) == "number" then
+        if value >= UINT32 then
+            local high = math.floor(value / UINT32)
+            return string.format("0x%x%08x", high, value - high * UINT32)
+        end
         return string.format("0x%x", value)
     end
 
@@ -785,7 +795,11 @@ local function parse_hex_address(value)
         return nil
     end
 
-    return tonumber(string.sub(normalized, 3), 16)
+    local hex = string.gsub(string.sub(normalized, 3), "^0+(%x)", "%1")
+    if #hex > 8 then
+        return tonumber(string.sub(hex, 1, -9), 16) * UINT32 + tonumber(string.sub(hex, -8), 16)
+    end
+    return tonumber(hex, 16)
 end
 
 local function get_module_name(module)
@@ -822,7 +836,20 @@ local function find_crash_module(modules, address)
     return best_module, best_base
 end
 
-local function make_native_frame_key(address, modules)
+--- Returns the file name of a module path ("C:\Game\game.exe" -> "game.exe").
+local function get_module_basename(module_name)
+    return string.match(tostring(module_name), "([^/\\]+)[/\\]*$") or tostring(module_name)
+end
+
+--- Returns a stable "module+offset" key for a native frame, or the address.
+-- The key has no install path, so the same crash groups together wherever the
+-- game is installed. The engine truncates module paths (63 characters on
+-- Windows), which can cut the executable's own file name, so the first
+-- module (the executable on Windows) is always called "app" in the fingerprint.
+-- @tparam string|number address The frame address
+-- @tparam table modules The crash modules
+-- @tparam boolean for_fingerprint Use "app" for the executable
+local function make_native_frame_key(address, modules, for_fingerprint)
     local normalized = normalize_hex_address(address)
     if not normalized then
         return nil
@@ -834,7 +861,11 @@ local function make_native_frame_key(address, modules)
     if module_name and module_base and number_address then
         local offset = number_address - module_base
         if offset >= 0 then
-            return tostring(module_name) .. "+" .. string.format("0x%x", offset)
+            local name = get_module_basename(module_name)
+            if for_fingerprint and type(modules) == "table" and module == modules[1] then
+                name = "app"
+            end
+            return name .. "+" .. normalize_hex_address(offset)
         end
     end
 
@@ -890,7 +921,7 @@ local function build_native_crash_fingerprint(signum, backtrace, modules)
     if type(backtrace) == "table" then
         local added = 0
         for i = 1, #backtrace do
-            local key = make_native_frame_key(backtrace[i], modules)
+            local key = make_native_frame_key(backtrace[i], modules, true)
             if key then
                 table.insert(fingerprint, key)
                 added = added + 1
@@ -1676,6 +1707,8 @@ local function outbox_resend_done(event_id, id, err_str, status)
     if id then
         outbox_remove(event_id)
         outbox_reset_backoff()
+        state.last_event_id = id
+        set_status("Cached event sent: " .. tostring(id), true)
         log_print("Cached event sent: " .. id)
         outbox_continue()
     elseif is_retry_status(status) then
@@ -1777,8 +1810,17 @@ end
 
 --- Makes the default offline cache id from the project title.
 -- @treturn string A folder-safe id
+--- Keeps only ASCII letters, digits, "_" and "-". Defold creates save folders
+-- with the ANSI file API on Windows, so a UTF-8 name such as "Çağrı" would
+-- become a garbled folder name.
+-- @tparam string value
+-- @treturn string
+local function make_folder_safe(value)
+    return (string.gsub(tostring(value or ""), "[^%w_%-]", ""))
+end
+
 local function make_default_cache_id()
-    local title = string.gsub(sys.get_config_string("project.title", ""), "[^%w_%-]", "")
+    local title = make_folder_safe(sys.get_config_string("project.title", ""))
     if title == "" then
         return "defold"
     end
@@ -2061,7 +2103,7 @@ end
 -- @tparam[opt=true] boolean config.offline_cache Save events to disk and resend them when sending fails (offline, server error, 429)
 -- @tparam[opt=30] number config.max_cached_events Maximum number of cached events; the oldest are dropped first
 -- @tparam[opt=2592000] number config.offline_cache_max_age Cached events older than this many seconds are dropped
--- @tparam[opt] string config.offline_cache_id Save-file folder for the cache (sys.get_save_file). Defaults to project.title
+-- @tparam[opt] string config.offline_cache_id Save-file folder for the cache (sys.get_save_file). Defaults to project.title. Only ASCII letters, digits, "_" and "-" are kept
 -- @tparam[opt=8192] number config.crash_extra_text_limit Text limit for encoded native crash fields
 -- @tparam[opt] table config.crash_user_field_names Optional name-to-index mapping for crash user fields
 -- @tparam[opt] table config.previous_crash_event Optional event overrides for previous native crash reports
@@ -2126,6 +2168,13 @@ function M.init(config)
     end
     if type(M.config.offline_cache_max_age) ~= "number" then
         M.config.offline_cache_max_age = DEFAULT_CACHE_MAX_AGE
+    end
+    if type(M.config.offline_cache_id) == "string" then
+        local safe_id = make_folder_safe(M.config.offline_cache_id)
+        if safe_id ~= M.config.offline_cache_id then
+            log_print("offline_cache_id changed to a folder-safe name: " .. safe_id)
+        end
+        M.config.offline_cache_id = safe_id
     end
     if type(M.config.offline_cache_id) ~= "string" or M.config.offline_cache_id == "" then
         M.config.offline_cache_id = make_default_cache_id()
